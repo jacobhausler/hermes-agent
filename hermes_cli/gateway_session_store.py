@@ -710,15 +710,17 @@ def session_store():
     return GatewaySessionStore()
 
 
-def create_titled_session(title):
-    """``chat -c <title> --create-if-missing`` for the classic CLI: the gateway's ``session.create``
-    with ``title`` (it resolves-or-creates under one owner lock), so this process writes no row.
-    Main's ``_create_titled_session`` minted the id and wrote the row itself, with no cwd stamp
-    (``row_cwd`` ""). Returns the id, or None when the gateway refused (the caller prints main's
-    "could not be created" copy)."""
-    params = _creation_policy({})
+def create_titled_session(title, *, launch=None):
+    """Create a named session with its launch policy before the CLI resumes it.
+
+    The gateway resolves-or-creates under one owner lock; an existing session's
+    frozen policy is still checked by ``open_session``. No client-side row write.
+    """
+    from agent.session_source import create_surface
+
+    params = _creation_policy(launch or {})
     params["cwd"] = _launch_cwd()
-    params["source"] = "cli"  # main's titled row is `cli` (hermes_cli.main._create_titled_session)
+    params["source"] = create_surface((launch or {}).get("source") or "cli")
     params["row_cwd"] = ""
     try:
         store = session_store()

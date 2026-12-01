@@ -466,6 +466,43 @@ def test_create_if_missing_titles_a_gateway_created_session(store, monkeypatch):
     assert params["title"] == "Fresh Named" and params["source"] and params["cwd"]
 
 
+@pytest.mark.parametrize("max_turns", [0, 18])
+def test_named_create_freezes_explicit_policy_before_resume(store, monkeypatch, max_turns):
+    """The real named-create entrypoint must freeze policy before checking a resume."""
+    import argparse
+
+    from hermes_cli import gateway_session_store as gss
+    from hermes_cli import main
+
+    db, client = store
+    monkeypatch.setattr(gss, "session_store", lambda: db)
+    monkeypatch.setattr(main, "_resolve_session_by_name_or_id", lambda name: None)
+    launch = dict(model="requested-model", provider="requested-provider", reasoning="high",
+                  max_turns=max_turns, run_budget=90, toolsets="file,terminal", source="workflow")
+    args = argparse.Namespace(continue_last="Pinned Named", create_if_missing=True,
+                              resume=None, **launch)
+    main._resolve_continue_arg(args, use_tui=False)
+    creates = [params for method, params in client.calls if method == "session.create"]
+    assert len(creates) == 1
+    params = creates[0]
+    expected = {**launch, "toolsets": ["file", "terminal"]}
+    assert {key: params.get(key) for key in expected} == expected
+    assert params["title"] == "Pinned Named" and params["row_cwd"] == ""
+    assert args.resume == "local-new"
+
+    frozen = snapshot(args.resume)
+    frozen["info"]["launch_request"] = params
+    gss._check_resume_launch(vars(args), frozen)
+    monkeypatch.setattr(main, "_resolve_session_by_name_or_id", lambda name: "local-new")
+    args.resume = None
+    main._resolve_continue_arg(args, use_tui=False)
+    assert args.resume == "local-new"
+    assert len([call for call in client.calls if call[0] == "session.create"]) == 1
+    gss._check_resume_launch(vars(args), frozen)
+    with pytest.raises(GatewayClientError, match="Resume retains gateway session policy"):
+        gss._check_resume_launch({**vars(args), "provider": "different-provider"}, frozen)
+
+
 def test_bare_continue_finds_the_last_session_the_cli_created(tmp_path, monkeypatch):
     """Bare ``-c`` (main.py ``_resolve_last_session``) reads main's labels too: a gateway row labelled
     ``local`` that the CLI created is CLI history."""
