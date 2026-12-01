@@ -486,6 +486,11 @@ def test_named_create_freezes_explicit_policy_before_resume(store, monkeypatch, 
     assert len(creates) == 1
     params = creates[0]
     expected = {**launch, "toolsets": ["file", "terminal"]}
+    # The live gateway's create contract refuses automation labels (``not a surface:
+    # 'workflow'`` — proven on a real gateway 2026-12-01), so the client clamps an
+    # unlisted launch source to the base-law label while every policy field still
+    # freezes verbatim.
+    expected["source"] = "cli"
     assert {key: params.get(key) for key in expected} == expected
     assert params["title"] == "Pinned Named" and params["row_cwd"] == ""
     assert args.resume == "local-new"
