@@ -381,44 +381,45 @@ class SessionAuthority:
         skipped; for a viewer that pages the transcript itself (Desktop over REST).
         *replay_from*: ``(epoch, sequence)`` this connection's reconnect replay answered (SessionEvents.catch_up)."""
         self.authorize(actor, ref, 'session:read')
-        from gateway.session_local_recovery import local_history, prepare_history, transcript_target
-        # The lineage read stays off the loop and the lock; without history the target is resolved under it.
-        prepared = await prepare_history(self, ref) if history else None
+        from gateway.session_local_recovery import history_is_current, prepare_history, transcript_target
         from gateway.session_onboarding import keep_from_discard
-        # The last await before the viewer joins: a fresh launch's claim is taken back with no yield
-        # before the join, and a delete already past it answers not_found below.
-        await keep_from_discard(self, ref.session_id)
-        # A delete or eviction can land during those awaits: re-check, so it answers not_found, never a KeyError.
-        self.authorize(actor, ref, 'session:read')
-        live = self.sessions[ref.session_id]
         from gateway.session_queued_controls import pending_rows
-        with live.event_stream.lock:
-            handle = self._handle(ref)  # before the viewer joins: a delete committed meanwhile is not_found
-            subscription = next((key for key, member in live.subscribers.items()
-                                 if member == actor), None) or uuid.uuid4().hex
-            live.subscribers[subscription] = actor
-            live.viewer_revision += 1
-            self.pending_closes.pop(ref.session_id, None)
-            from gateway.session_viewer_close import cancel_orphan_close
-            cancel_orphan_close(self, ref.session_id)
-            from agent.subagents.background import allow_for_session
-            allow_for_session((self.profile_id, ref.session_id))  # a closed session's work may start again
-            transport = self.events.get(actor.transport_id)
-            if transport is not None:
-                if replay_from is not None and not live.event_stream.fanout.contains(transport):
-                    live.event_stream.catch_up(transport, *replay_from)
-                live.event_stream.fanout.attach(transport)
-                live.event_stream.on_overflow = partial(self._retire_overflowed, ref.session_id)
-            active_generation = handle.execution_generation if handle.execution_state == "running" else None
-            prompts = live.controls.snapshot(ref.session_id, active_generation)
-            epoch, sequence = live.event_stream.watermark()
-            if history:
-                history, target = self.unless_deleted(ref, lambda: tuple(local_history(self, ref, prepared))), None
-            else:
-                history, target = (), self.unless_deleted(ref, lambda: transcript_target(self, ref))
-            snapshot = SubscriptionSnapshot(subscription, handle, epoch, sequence, history,
-                                        tuple(self._pending_receipt(r) for r in pending_rows(self, ref)), prompts,
-                                        transcript_target=target)
+        while True:
+            prepared = await prepare_history(self, ref) if history else None
+            await keep_from_discard(self, ref.session_id)
+            # A delete or eviction can land during the read. Re-authorize before joining.
+            self.authorize(actor, ref, 'session:read')
+            live = self.sessions[ref.session_id]
+            with live.event_stream.lock:
+                handle = self._handle(ref)
+                if history and not self.unless_deleted(ref, lambda: history_is_current(self, ref, prepared)):
+                    continue
+                subscription = next((key for key, member in live.subscribers.items()
+                                     if member == actor), None) or uuid.uuid4().hex
+                live.subscribers[subscription] = actor
+                live.viewer_revision += 1
+                self.pending_closes.pop(ref.session_id, None)
+                from gateway.session_viewer_close import cancel_orphan_close
+                cancel_orphan_close(self, ref.session_id)
+                from agent.subagents.background import allow_for_session
+                allow_for_session((self.profile_id, ref.session_id))
+                transport = self.events.get(actor.transport_id)
+                if transport is not None:
+                    if replay_from is not None and not live.event_stream.fanout.contains(transport):
+                        live.event_stream.catch_up(transport, *replay_from)
+                    live.event_stream.fanout.attach(transport)
+                    live.event_stream.on_overflow = partial(self._retire_overflowed, ref.session_id)
+                active_generation = handle.execution_generation if handle.execution_state == "running" else None
+                prompts = live.controls.snapshot(ref.session_id, active_generation)
+                epoch, sequence = live.event_stream.watermark()
+                if prepared is not None:
+                    transcript, target = tuple(prepared[2]), None
+                else:
+                    transcript, target = (), self.unless_deleted(ref, lambda: transcript_target(self, ref))
+                snapshot = SubscriptionSnapshot(subscription, handle, epoch, sequence, transcript,
+                                            tuple(self._pending_receipt(r) for r in pending_rows(self, ref)), prompts,
+                                            transcript_target=target)
+                break
         from gateway.session_viewer_close import cancel_persisted_close
         await asyncio.to_thread(cancel_persisted_close, self, ref.session_id)  # the viewer cancels it
         from gateway.session_deferred_pick import reask_on_attach

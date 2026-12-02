@@ -333,23 +333,16 @@ def _live_rows(store, target):
         target, ConversationRequest(include_row_ids=True))]
 
 
-def display_rows(store, target):
-    """``(live row ids, display rows, truncated)`` of physical *target*, the live ids read first
-    (``local_history``'s fence). The display rows are the compression lineage as main's resume and the
-    REST transcript show it: every live row, and the newest compaction-archived rows that fit what the
-    live rows leave of ``RESUME_HISTORY_BYTES`` (``truncated`` when older ones were left out). A lineage
-    over the resume cap shows only the live rows."""
+def display_rows(store, target, live_rows):
+    """Display lineage capped by the byte budget left after the live transcript."""
     from persistence.conversation.messages import ConversationRequest, ResumeTooLarge, TranscriptView
     from storage_limits import resolved_max_resume_messages
-    live_rows = _live_rows(store, target)
-    live = {row['_row_id'] for row in live_rows}
     try:
         store.messages.assert_resume_safe(target, max_messages=resolved_max_resume_messages())
     except ResumeTooLarge:
-        return live, [], False
-    kept, truncated = _fit_archive(live_rows, [row.as_openai_message() for row in store.messages.read_conversation(
+        return [], False
+    return _fit_archive(live_rows, [row.as_openai_message() for row in store.messages.read_conversation(
         target, ConversationRequest(view=TranscriptView.DISPLAY, include_lineage=True, include_row_ids=True))])
-    return live, kept, truncated
 
 
 def _fit_archive(live_rows, display):
@@ -367,10 +360,31 @@ def _fit_archive(live_rows, display):
     return kept[::-1], truncated
 
 
+def _history_revision(store, target):
+    return store.messages.conversation_revision(target, include_lineage=True)
+
+
+def _read_history_snapshot(store, target):
+    with store.messages.read_snapshot() as consistent:
+        revision = _history_revision(store, target)
+        rows = _history_rows(store, target)
+        if consistent() or (not consistent.pinned and _history_revision(store, target) == revision):
+            return target, revision, rows
+    return None
+
+
 async def prepare_history(authority, ref):
-    """``local_history``'s lineage read, off the owner loop; the locked part re-reads only the live tip."""
+    """Read and format the transcript off the owner loop before taking the event-stream lock."""
     target = transcript_target(authority, ref)
-    return target, await asyncio.to_thread(display_rows, authority_persistence(authority), target)
+    return await asyncio.to_thread(_read_history_snapshot, authority_persistence(authority), target)
+
+
+def history_is_current(authority, ref, prepared):
+    if prepared is None:
+        return False
+    target = transcript_target(authority, ref)
+    return (prepared[0] == target
+            and prepared[1] == _history_revision(authority_persistence(authority), target))
 
 
 def omitted_history_state(store, target):
@@ -422,23 +436,18 @@ def local_history(authority, ref, prepared=None):
     Each row carries its durable ``messages.id`` as ``row_id`` (the ``TranscriptMessage`` field
     Desktop hydration and the legacy ``session.history`` already use): a ``session.mutate`` rewind
     addresses its ``target_message_id`` by it, so a snapshot without it leaves no way to undo/retry.
-    *prepared* (``prepare_history``) is kept while every row it read as live still is; a rewind or
-    compaction since then re-reads the lineage here. When the byte budget left older archived rows out
-    (``display_rows``), the first row carries ``archived_truncated: true``.
+    *prepared* can be reused while its physical target and transcript revision still match.
+    When archived rows exceed the byte budget, the first returned row carries
+    ``archived_truncated: true``.
     """
-    store = authority_persistence(authority)
-    target = transcript_target(authority, ref)
-    read_live, display, truncated = (prepared[1] if prepared is not None and prepared[0] == target
-                                     else display_rows(store, target))
+    if prepared is not None and history_is_current(authority, ref, prepared):
+        return prepared[2]
+    return _history_rows(authority_persistence(authority), transcript_target(authority, ref))
+
+
+def _history_rows(store, target):
     live = _live_rows(store, target)
-    live_ids = {row['_row_id'] for row in live}
-    if not read_live <= live_ids:
-        read_live, display, truncated = display_rows(store, target)
-        live = _live_rows(store, target)
-    elif live_ids - read_live:
-        # Rows appended since the prepare count against the archive budget too (no lineage re-read).
-        display, cut = _fit_archive(live, display)
-        truncated = truncated or cut
+    display, truncated = display_rows(store, target, live)
     rows = [{**{k: v for k, v in row.items() if k != '_row_id'}, 'row_id': row['_row_id']}
             for row in _merge_live_in_stored_order(display, live)]
     if truncated and rows:

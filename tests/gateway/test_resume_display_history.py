@@ -181,6 +181,26 @@ async def test_a_long_archived_history_keeps_the_resume_reply_bounded(tmp_path, 
 
 
 @pytest.mark.asyncio
+async def test_resume_does_not_read_message_bodies_on_gateway_loop(tmp_path, monkeypatch):
+    from gateway import session_local_recovery as recovery
+
+    authority, actor, ref, physical = await _local_session(tmp_path, monkeypatch)
+    _append(authority.persistence, physical, 'persisted question', 'persisted answer')
+    owner_thread = threading.get_ident()
+    read_live = recovery._live_rows
+    reads = []
+
+    def load(store, target):
+        reads.append(threading.get_ident())
+        return read_live(store, target)
+
+    monkeypatch.setattr(recovery, '_live_rows', load)
+    reply = await _resume(authority, actor, ref)
+    assert [r['content'] for r in reply['messages']] == ['persisted question', 'persisted answer']
+    assert reads and owner_thread not in reads
+
+
+@pytest.mark.asyncio
 async def test_a_row_appended_during_prepare_counts_against_the_archive_budget(tmp_path, monkeypatch):
     """A live row landing between the off-loop prepare and the locked read shrinks what the archive may
     use, as a fresh read would: the raced reply is no larger than the fresh one (review of #140971)."""
