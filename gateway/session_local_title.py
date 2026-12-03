@@ -6,7 +6,25 @@ applies the classic CLI rule (``hermes_cli.main._resolve_session_by_name_or_id``
 """
 from __future__ import annotations
 
+import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
+from weakref import WeakValueDictionary
+
 from persistence.core.errors import AuthorityRefusal
+
+
+@asynccontextmanager
+async def titled_create_guard(authority, title, request_id=None):
+    locks = getattr(authority, '_titled_create_locks', None)
+    if locks is None:
+        locks = authority._titled_create_locks = WeakValueDictionary()
+    # A bare title can resolve to a numbered continuation via SQLite LIKE.
+    family = title.partition(' #')[0].lower()
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(locks.setdefault(('title', family), asyncio.Lock()))
+        if isinstance(request_id, str) and request_id:
+            await stack.enter_async_context(locks.setdefault(('request', request_id), asyncio.Lock()))
+        yield
 
 
 def resolve_titled_session(authority, actor, name, *, missing_ok=False):
