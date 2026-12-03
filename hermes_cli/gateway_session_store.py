@@ -206,10 +206,14 @@ class GatewaySessionStore:
 
     def _create_params(self, launch, title, record_cwd):
         from agent.session_source import CLI_FAMILY_SOURCES, create_surface, session_source_for
+        from gateway.session_policy import SURFACES
         params = _creation_policy(launch or {})
         params["cwd"] = _launch_cwd()
-        # Main's row label: ``cli``, ``oneshot`` for a finite -q/-Q run, or an explicit --source.
-        params["source"] = create_surface(session_source_for("cli"))
+        # Main's row label: ``cli``, ``oneshot`` for a finite -q/-Q run, or an explicit --source,
+        # clamped to the create contract's surfaces (automation labels like ``workflow`` are not
+        # creation surfaces; the gateway refuses them, and base law created such rows as ``cli``).
+        source = create_surface(session_source_for("cli"))
+        params["source"] = source if source in SURFACES else "cli"
         # Main's row stamp (run_agent._launch_cwd_for_session): this process's cwd (``-w`` never
         # chdirs, so the repo root), only for a CLI-family label on a local terminal backend.
         local = (os.getenv("TERMINAL_ENV") or "local").strip().lower() in ("", "local")
@@ -710,15 +714,23 @@ def session_store():
     return GatewaySessionStore()
 
 
-def create_titled_session(title):
-    """``chat -c <title> --create-if-missing`` for the classic CLI: the gateway's ``session.create``
-    with ``title`` (it resolves-or-creates under one owner lock), so this process writes no row.
-    Main's ``_create_titled_session`` minted the id and wrote the row itself, with no cwd stamp
-    (``row_cwd`` ""). Returns the id, or None when the gateway refused (the caller prints main's
-    "could not be created" copy)."""
-    params = _creation_policy({})
+def create_titled_session(title, *, launch=None):
+    """Create a named session with its launch policy before the CLI resumes it.
+
+    The gateway resolves-or-creates under one owner lock; an existing session's
+    frozen policy is still checked by ``open_session``. No client-side row write.
+    """
+    from agent.session_source import create_surface
+    from gateway.session_policy import SURFACES  # the create contract's own surface table
+
+    params = _creation_policy(launch or {})
     params["cwd"] = _launch_cwd()
-    params["source"] = "cli"  # main's titled row is `cli` (hermes_cli.main._create_titled_session)
+    # The create label rides the launch, clamped to the contract's surfaces: automation
+    # labels (``workflow``, ``cron``, ``kanban``) are not creation surfaces and the
+    # gateway refuses them — base law created every titled row as ``cli`` and the
+    # title carries the provenance, so an unlisted label falls the same way.
+    source = create_surface((launch or {}).get("source") or "cli")
+    params["source"] = source if source in SURFACES else "cli"
     params["row_cwd"] = ""
     try:
         store = session_store()
