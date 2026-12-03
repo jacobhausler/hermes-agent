@@ -357,6 +357,15 @@ notarization. The existing after-sign hook owns submission and stapling.
 Publication checks signatures, the stapled ticket, and Gatekeeper assessment.
 Unsigned local builds do not satisfy these gates.
 
+A `pack` (`--dir`) run on a host without a Developer ID identity yields a
+linker-signed bundle: the main executable keeps its link-time signature and the
+code layout reports `Sealed Resources=none`. That output is not relaunchable as
+is against existing TCC grants. A downstream verifier that installs or swaps
+such a bundle in place must apply the same re-sign the in-app update flow
+applies before first launch: `_desktop_macos_relaunchable_fixup`
+(`hermes_cli/main_desktop.py`) clears quarantine xattrs and applies an
+identifier-pinned ad-hoc signature, keeping the packaged entitlements.
+
 Both DMG and ZIP artifacts are required by the release pipeline. The ZIP is
 the update artifact, not an optional duplicate of the download DMG.
 See [macOS bundle updates](../../docs/macos-bundle-updates.md) for feed validation
