@@ -54,15 +54,19 @@ def take_turn_report_path(environ: MutableMapping[str, str] = os.environ) -> str
     return environ.pop(TURN_REPORT_FILE_ENV, None) or None
 
 
-def write_turn_report(path: str | None, *, exit_code: int, error: str = "", reply: str = "") -> None:
+def write_turn_report(path: str | None, *, exit_code: int, error: str = "", reply: str = "",
+                      turn_exit_reason: str | None = None) -> None:
     """Atomically record ``{pid, exit_code, error, reply}`` at *path*; a no-op without a path. Never
     raises: the report is the spawner's convenience, the turn itself is already persisted. ``reply``
-    is what the run will print — a spawner booking a lingering child from its report relays it."""
+    is what the run will print — a spawner booking a lingering child from its report relays it.
+    A nonempty ``turn_exit_reason`` preserves the turn owner's typed outcome."""
     if not path:
         return
     from utils import atomic_json_write
 
     record = {"pid": os.getpid(), "exit_code": int(exit_code), "error": str(error or ""), "reply": str(reply or "")}
+    if isinstance(turn_exit_reason, str) and turn_exit_reason:
+        record["turn_exit_reason"] = turn_exit_reason
     # 0600 from creation: the record now carries the turn's answer, like the 0600 query file beside it.
     with contextlib.suppress(Exception):
         atomic_json_write(path, record, indent=None, mode=0o600)
