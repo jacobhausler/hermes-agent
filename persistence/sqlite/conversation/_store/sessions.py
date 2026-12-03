@@ -1794,6 +1794,13 @@ def delete_sessions(
     if not unique_ids:
         return 0, ()
     removed_ids: list[str] = []
+    # Read message bodies before taking the writer: the sweep that removes tens of
+    # thousands of sessions used to hold the SQLite writer for its whole body scan, and every turn
+    # flush queued behind it. The scan covers the REQUESTED ids; ids the transaction adds through
+    # lineage/compression expansion were never scanned and take the inline scan for themselves
+    # (fence: retire_spillover).
+    from persistence.sqlite.conversation._store.media import scan_spillover_candidates
+    scan = scan_spillover_candidates(holder, unique_ids)
     def _do(conn):
         existing = [row["id"] for chunk in _id_chunks(unique_ids) for row in conn.execute(
             f"SELECT id FROM sessions WHERE id IN ({_session_ids_placeholders(chunk)})", chunk,
@@ -1839,7 +1846,7 @@ def delete_sessions(
                 return 0
             expanded = expand(existing)
         from persistence.sqlite.conversation._store.retirement import retire_sessions
-        retire_sessions(conn, expanded, media_root=media_root)
+        retire_sessions(conn, expanded, media_root=media_root, spillover_scan=scan)
         delegate_ids = _delete_delegate_children(conn, expanded, media_root=media_root)
         for chunk in _id_chunks(expanded):
             ph = _session_ids_placeholders(chunk)

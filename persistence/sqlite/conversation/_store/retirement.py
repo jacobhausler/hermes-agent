@@ -94,7 +94,7 @@ _LIVE_LEDGER_SQL = """SELECT 1 FROM session_admissions WHERE target_session_id=?
     UNION ALL SELECT 1 FROM worker_executions WHERE session_id=? AND status IN ('registered','running','unknown') LIMIT 1"""
 
 
-def retire_sessions(conn, session_ids, *, expiring=(), media_root):
+def retire_sessions(conn, session_ids, *, expiring=(), media_root, spillover_scan=None):
     """The complete deletion fence for ids that are being deleted in this transaction.
 
     Terminal receipts alone are not enough: without the ``RETIRED_PREFIX`` marker an exact
@@ -104,7 +104,7 @@ def retire_sessions(conn, session_ids, *, expiring=(), media_root):
     ``delete_session*``, prunes and sweeps) must publish the whole fence, so it lives here once.
     The marker of an id in *expiring* (a housekeeping sweep's) ages out at the retry horizon."""
     from persistence.sqlite.conversation._store.media import retire_spillover
-    retire_spillover(conn, session_ids)  # before the caller's DELETEs take the pointers away
+    retire_spillover(conn, session_ids, scan=spillover_scan)  # before the caller's DELETEs take the pointers away
     retire_terminal_receipts(conn, session_ids, media_root=media_root)
     retire_mutation_receipts(conn, session_ids)
     retire_routes(conn, session_ids, expiring=expiring)
@@ -173,7 +173,7 @@ def _derived_api_sessions(conn, session_ids):
         (json.dumps(list(session_ids)),))}
 
 
-def retire_prunable(conn, session_ids, *, media_root):
+def retire_prunable(conn, session_ids, *, media_root, spillover_scan=None):
     """Sweep variant of :func:`retire_sessions`: fence the idle sessions and return only those ids.
     A session with live or unknown work is skipped, so one busy row cannot abort a whole
     prune/empty-session sweep (explicit deletes still refuse with ``session_busy``). A local
@@ -194,7 +194,8 @@ def retire_prunable(conn, session_ids, *, media_root):
         return swept.issuperset(whole) and not any(conn.execute(_LIVE_LEDGER_SQL, (x, x)).fetchone() for x in whole)
     quiet = [sid for sid in session_ids if removable(sid)]
     derived |= _derived_api_sessions(conn, quiet)
-    retire_sessions(conn, quiet, expiring=[sid for sid in quiet if sid not in derived], media_root=media_root)
+    retire_sessions(conn, quiet, expiring=[sid for sid in quiet if sid not in derived], media_root=media_root,
+                    spillover_scan=spillover_scan)
     return quiet
 
 
