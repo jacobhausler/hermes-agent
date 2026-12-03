@@ -503,19 +503,16 @@ class AuthorityConnection:
         return await readiness(self.authority, self.actor, params, runtime=True)
 
     async def create(self, ref, params):
-        from gateway.session_local_title import validate_title
+        from gateway.session_local_title import titled_create_guard, validate_title
         title = validate_title(params.pop('title')) if 'title' in params else None
         if title is None:
-            return await self._create(params, None)
-        # ``-c <title> --create-if-missing``: resolve -> create -> title is one owner step per
-        # authority (the commits run off the loop), so concurrent programmatic callers converge.
-        lock = getattr(self.authority, '_titled_create_lock', None)
-        if lock is None:
-            lock = self.authority._titled_create_lock = asyncio.Lock()
-        async with lock:
-            return await self._create(params, title)
+            ref = await self._resolve_or_create(params, None)
+        else:
+            async with titled_create_guard(self.authority, title, params.get('request_id')):
+                ref = await self._resolve_or_create(params, title)
+        return await self.resume(ref, {})
 
-    async def _create(self, params, title):
+    async def _resolve_or_create(self, params, title):
         from gateway.session_local import commit_local_session, stage_local_session, staged_creation_follows
         from gateway.session_local_recovery import restore_local_session
         from gateway.session_local_title import resolve_titled_session, title_new_session
@@ -566,7 +563,7 @@ class AuthorityConnection:
                 await tracked_write(self.authority, partial(title_new_session, self.authority, ref, title))
             if hidden:
                 await tracked_write(self.authority, partial(store.sessions.set_hidden, ref.session_id, True))
-        return await self.resume(ref, {})
+        return ref
 
     async def ping(self, ref, params):
         if not self.actor.capabilities:
