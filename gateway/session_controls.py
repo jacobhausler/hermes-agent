@@ -581,7 +581,7 @@ class AuthorityConnection:
         from gateway.session_skin import resolved_skin
         return {'instance_id': self.authority.instance_id, 'profile_id': self.authority.profile_id,
                 'authority_epoch': self.authority.epoch,
-                'capabilities': ['durable-admission-v1', 'event-replay-v1', 'local-cli-create-v1', 'acp-editor-policy-v1',
+                'capabilities': ['durable-admission-v1', 'prompt-receipt-input-id-v1', 'event-replay-v1', 'local-cli-create-v1', 'acp-editor-policy-v1',
                                  'acp-session-mcp-v1', 'clarify-batch-v1', 'plugin-rpc-v1', 'session-client-v1', 'session-transcript-v1', 'session-list-picker-v1',
                                  'session-list-cursor-v1'],
                 'session_create': {'sources': sorted(SURFACES),
@@ -927,7 +927,16 @@ class AuthorityConnection:
         return result
 
     async def receipt(self, ref, params):
-        receipt = await self.authority.receipt(self.actor, ref, params.get('admission_id'))
+        by_input = 'input_id' in params
+        if by_input == ('admission_id' in params):
+            raise AuthorityRefusal('invalid_params')
+        key = params['input_id' if by_input else 'admission_id']
+        if not isinstance(key, str) or not key:
+            raise AuthorityRefusal('invalid_params')
+        if by_input:
+            receipt = await self.authority.receipt(self.actor, ref, None, input_id=key)
+        else:
+            receipt = await self.authority.receipt(self.actor, ref, key)
         out = asdict(receipt)
         if params.get('include_result') is True and receipt.status == 'terminal':
             # The exact structured result the turn committed with settlement (`finish_result`):
