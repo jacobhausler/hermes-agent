@@ -22,6 +22,28 @@ def cron_output_dir_display(job_id: str) -> str:
 _HTTP_STATUS_IN_TEXT = re.compile(r"(?:\bHTTP\b|\bError code\b|\bstatus(?: code)?\b)\W{0,3}(\b[45]\d\d\b)", re.IGNORECASE)
 _LEADING_EXC_TYPE = re.compile(r"^(?:[\w.]+\.)?([A-Z]\w*(?:Error|Timeout|Exception))\s*:")
 
+# Local state.db write contention. Two canonical shapes (persistence/sqlite): in-process
+# ``WriterMutexTimeout: database is locked (in-process state.db writer mutex exceeded write
+# patience)`` and cross-process ``database is locked (another Hermes process held the state.db
+# write lock for over Ns …)``. The class name ends in "Timeout", so text-based provider
+# classification blamed a model-service timeout and the notice claimed a fallback-provider
+# failure for a failure that never touched the network (field-reported: keeper-watch
+# 6241fc053308, 2026-11-25 UTC). The shape gate keeps provider prose that merely contains
+# "locked"/"busy" out of the bucket; ``storage_errors.classify_persistence_error`` stays the
+# authority on the "locked" cause.
+_STORAGE_LOCK_SHAPE = re.compile(
+    r"database is locked|state\.db write lock|writer mutex", re.IGNORECASE
+)
+
+
+def is_storage_contention(text: str) -> bool:
+    """True when a cron failure string names local state.db write contention."""
+    if not _STORAGE_LOCK_SHAPE.search(text):
+        return False
+    from storage_errors import classify_persistence_error
+
+    return classify_persistence_error(text) == "locked"
+
 
 def classify_cron_failure_reason(text: str) -> str:
     """``FailoverReason`` value for a cron failure string (``"unknown"`` when unclassifiable).
@@ -132,6 +154,17 @@ def script_timeout_notice(job_name: str, job_id: str) -> str:
         f"⚠️ Cron '{job_name}' failed: its script timed out. No model was invoked. "
         f"Check the script's output under {cron_output_dir_display(job_id)} or `hermes cron runs {job_id}`, "
         f"then run it again with `hermes cron run {job_id}`."
+    )
+
+
+def storage_contention_notice(job_name: str, job_id: str, cleaned_error: str) -> str:
+    """state.db writer contention: the local store was busy and the model service was never the
+    limiter. The actual error text is retained — replacing it hid what to look at."""
+    return (
+        f"⚠️ Cron '{job_name}' failed: local storage contention — the state.db writer was busy "
+        f"({cleaned_error}). No model service was involved. It will run again at its next "
+        f"scheduled time; `hermes cron run {job_id}` tries now. "
+        f"Run log: `hermes cron runs {job_id}`."
     )
 
 

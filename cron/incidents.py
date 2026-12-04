@@ -32,6 +32,11 @@ EXECUTIONS_FILE: Optional[Path] = None
 INCIDENT_STATES = ("detected", "alerted", "resolved", "closed")
 _FAILURE_TYPE_ORDER = (
     ("rate_limit", (r"\b429\b", "rate limit", "usage limit", "quota")),
+    # storage BEFORE timeout: ``WriterMutexTimeout`` carries "timeout" in its class name but is
+    # local state.db write contention, not a model-service timeout (field-reported: keeper-watch
+    # 6241fc053308 grouped as timeout while a healthy route was blamed). See
+    # ``cron.scheduler_failure_copy.is_storage_contention`` for the same ordering law.
+    ("storage", ("writemutex", "writer mutex", "database is locked", "state.db write lock")),
     ("timeout", ("timeout", "timed out")),
     ("auth", (r"\b401\b", "unauthorized", "authentication", "auth")),
     ("delivery", ("delivery", "deliver", "delivering")),
