@@ -265,8 +265,8 @@ def get_nt_namespace_error(path: str, *, verb: str = "Access") -> Optional[str]:
     )
 
 
-def build_write_denied_paths(home: str) -> set[str]:
-    """Return exact sensitive paths that must never be written."""
+def _home_write_denied_paths(home: str) -> set[str]:
+    """Resolve exact sensitive paths relative to one OS home."""
     # ``~/.ssh/config`` is deliberately NOT hard-denied: no key bytes, and editing
     # it is routine. It can carry ProxyCommand / Match exec, so it goes through the
     # approval gate instead (_approval_paths_by_key).
@@ -274,6 +274,11 @@ def build_write_denied_paths(home: str) -> set[str]:
         (".ssh", "authorized_keys"), (".ssh", "id_rsa"), (".ssh", "id_ed25519"),
         *((name,) for name in HOME_CREDENTIAL_FILES),
     )
+    return {os.path.realpath(os.path.join(home, *f)) for f in home_files}
+
+
+def _shared_write_denied_paths() -> set[str]:
+    """Resolve exact paths shared by every OS-home check, once per verdict."""
     # Secret material under HERMES_HOME, on the active profile, every sibling profile
     # and the global root: overwriting the root .env leaks credentials across every profile that
     # inherits it, and the root Anthropic PKCE store is still read by default /
@@ -290,7 +295,6 @@ def build_write_denied_paths(home: str) -> set[str]:
         *SECRET_CACHE_STORES,
     )
     paths = [
-        *(os.path.join(home, *f) for f in home_files),
         *(str(base / f) for base in _credential_store_dirs() for f in hermes_files),
         "/etc/sudoers", "/etc/passwd", "/etc/shadow",
     ]
@@ -399,12 +403,13 @@ def _classify_resolved_write_denial(homes: set[str], resolved: str) -> Optional[
     # prompt. The protected-subpath and HERMES_WRITE_SAFE_ROOT checks below still apply.
     key = deny_key(resolved)
     ssh_configs = {deny_key(os.path.realpath(os.path.join(home, ".ssh", "config"))) for home in homes}
-    if key not in ssh_configs and any(
-        key in map(deny_key, build_write_denied_paths(home))
-        or any(key.startswith(deny_key(prefix)) for prefix in build_write_denied_prefixes(home))
-        for home in homes
-    ):
-        return "credential"
+    if key not in ssh_configs:
+        if key in map(deny_key, _shared_write_denied_paths()) or any(
+            key in map(deny_key, _home_write_denied_paths(home))
+            or any(key.startswith(deny_key(prefix)) for prefix in build_write_denied_prefixes(home))
+            for home in homes
+        ):
+            return "credential"
 
     for base in _credential_store_dirs():
         for sub in HERMES_PROTECTED_SUBPATHS:
