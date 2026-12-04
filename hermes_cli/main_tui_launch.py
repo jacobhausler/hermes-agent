@@ -27,6 +27,18 @@ def _bypass_chat_launch(args) -> bool:
         and not getattr(args, "tui", False)
 
 
+def _use_gateway_transport_chat(args) -> bool:
+    from hermes_cli.stream_json import stream_json_requested
+
+    transport = stream_json_requested(args) or _bypass_chat_launch(args)
+    cap = getattr(args, "max_provider_requests", None)
+    if cap is not None and (
+        cap < 0 or transport or not (getattr(args, "query", None) or getattr(args, "query_file", None))
+    ):
+        raise SystemExit("--max-provider-requests requires a nonnegative limit and a classic finite query")
+    return transport
+
+
 def _read_tui_active_session_file(path: Optional[str]) -> Optional[str]:
     if not path:
         return None
@@ -334,6 +346,8 @@ _TUI_UNFORWARDED = {"api_key": "--api-key", "base_url": "--base-url", "reasoning
 
 
 def _refuse_unforwarded_tui_flags(args) -> None:
+    if getattr(args, "max_provider_requests", None) is not None:
+        raise SystemExit("--max-provider-requests is unsupported in TUI mode")
     flags = [flag for name, flag in _TUI_UNFORWARDED.items() if getattr(args, name, None)]
     if flags:
         print(f"Error: Unsupported --tui options: {', '.join(flags)}. No session was started.\n"

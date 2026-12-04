@@ -752,6 +752,7 @@ from hermes_cli.main_tui_launch import (
     _refuse_unforwarded_tui_flags,
     _resolve_use_tui,
     _sync_bundled_skills_quietly,
+    _use_gateway_transport_chat,
 )
 
 
@@ -1490,16 +1491,9 @@ _CHAT_PASSTHROUGH = (
 
 def cmd_chat(args):
     """Run interactive chat CLI."""
-    from hermes_cli.stream_json import stream_json_requested
-    request_ceiling = getattr(args, "max_provider_requests", None)
-    if request_ceiling is not None and (
-        request_ceiling < 0 or stream_json_requested(args) or _bypass_chat_launch(args)
-        or not (getattr(args, "query", None) or getattr(args, "query_file", None))
-    ):
-        raise SystemExit("--max-provider-requests requires a nonnegative limit and a classic finite query")
     # stream-json and the --safe-mode / --ignore-user-config bypass keep the transport client; the
     # classic CLI (interactive, -q/-Q) is main's HermesCLI with a gateway-backed agent (gateway_agent.py).
-    if stream_json_requested(args) or _bypass_chat_launch(args):
+    if _use_gateway_transport_chat(args):
         from hermes_cli.gateway_chat_startup import launch_gateway_chat
         sys.exit(launch_gateway_chat(args))
     _apply_safe_mode(args)
@@ -1507,8 +1501,6 @@ def cmd_chat(args):
     _guard_noninteractive_user_config(args)
     use_tui = _resolve_use_tui(args)
     if use_tui:
-        if request_ceiling is not None:
-            raise SystemExit("--max-provider-requests is unsupported in TUI mode")
         _refuse_unforwarded_tui_flags(args)
 
     _resolve_chat_session_args(args, use_tui)
@@ -1581,19 +1573,9 @@ def cmd_chat(args):
     kwargs = {k: v for k, v in kwargs.items() if v is not None}
 
     try:
-        from cli import main as cli_main
-        from hermes_cli.observability.shared_metrics_process import begin_process
+        from hermes_cli.gateway_agent import run_classic_gateway_chat
 
-        begin_process("cli")
-        if request_ceiling is None:
-            cli_main(**kwargs)
-        else:
-            from hermes_cli.gateway_agent import _finite_provider_request_ceiling
-            token = _finite_provider_request_ceiling.set(request_ceiling)
-            try:
-                cli_main(**kwargs)
-            finally:
-                _finite_provider_request_ceiling.reset(token)
+        run_classic_gateway_chat(getattr(args, "max_provider_requests", None), kwargs)
     except ValueError as e:
         print(f"Error: {e}")
         sys.exit(1)

@@ -34,6 +34,7 @@ from agent.errors import EmptyStreamError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
 from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.chat_completion_stream_monitor import StreamingWaitMonitor, StreamLifetimeExceeded
+from agent.stream_diag import estimate_stream_chunk_bytes
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
 from agent.turn_context import substitute_api_content
@@ -509,34 +510,6 @@ def _merge_nous_portal_messages_extra_body(agent, anthropic_kwargs: dict, api_me
     except Exception as exc:
         logger.debug("Nous Portal extra_body merge failed: %s", exc)
     return anthropic_kwargs
-
-
-def _estimate_chunk_bytes(chunk: Any) -> int:
-    """Cheap per-chunk size estimate for the stream diagnostic counters: delta
-    string lengths plus a framing floor (~3x cheaper than ``len(repr(chunk))``
-    in the agent's hottest loop). Unknown shapes just keep the floor."""
-    size = 40  # SSE/JSON framing floor per chunk
-
-    def _add(obj, *attrs):
-        nonlocal size
-        for attr in attrs:
-            v = getattr(obj, attr, None)
-            if isinstance(v, str):
-                size += len(v)
-
-    with contextlib.suppress(Exception):
-        choices = getattr(chunk, "choices", None)
-        if choices:
-            delta = getattr(choices[0], "delta", None)
-            if delta is not None:
-                _add(delta, "content", "reasoning_content", "reasoning")
-                for tc in getattr(delta, "tool_calls", None) or ():
-                    fn = getattr(tc, "function", None)
-                    if fn is not None:
-                        _add(fn, "arguments", "name")
-        else:
-            _add(getattr(chunk, "delta", None), "text", "partial_json")
-    return size
 
 
 # ── Cross-turn stale-call circuit breaker (#58962) ─────────────────────
@@ -2797,7 +2770,7 @@ class _StreamingCall(StreamingWaitMonitor):
             if diag.get("first_chunk_at") is None:
                 diag["first_chunk_at"] = self.last_chunk_time["t"]
             # Delta-length estimate: ~3x cheaper than repr() per chunk.
-            diag["bytes"] = int(diag.get("bytes", 0)) + _estimate_chunk_bytes(chunk)
+            diag["bytes"] = int(diag.get("bytes", 0)) + estimate_stream_chunk_bytes(chunk)
 
     def _take_chunk(self, diag, chunk, llamacpp: bool) -> bool:
         """Count a real chunk; a llama-server prompt-progress chunk (True) is liveness, no first token."""

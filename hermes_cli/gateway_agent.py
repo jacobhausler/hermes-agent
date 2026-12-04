@@ -17,11 +17,13 @@ import threading
 import time
 import uuid
 from contextlib import suppress
+from contextvars import ContextVar
 
 from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
 from hermes_cli.gateway_connection import DISCONNECTED, NOT_SENT, CallStopped, lost_before
 
 logger = logging.getLogger(__name__)
+_finite_provider_request_ceiling: ContextVar[int | None] = ContextVar("finite_provider_request_ceiling", default=None)
 
 # How long a turn waits for its settlement after an interrupt (main: cli_chat_turn_mixin 10 s).
 INTERRUPT_SETTLE_SECONDS = 10.0
@@ -84,9 +86,20 @@ class _Turn:
         self._shown, self._spoken = [], []
 
 
-from contextvars import ContextVar
+def run_classic_gateway_chat(request_ceiling: int | None, kwargs: dict) -> None:
+    from cli import main as cli_main
+    from hermes_cli.observability.shared_metrics_process import begin_process
 
-_finite_provider_request_ceiling = ContextVar("finite_provider_request_ceiling", default=None)
+    begin_process("cli")
+    if request_ceiling is None:
+        cli_main(**kwargs)
+        return
+    token = _finite_provider_request_ceiling.set(request_ceiling)
+    try:
+        cli_main(**kwargs)
+    finally:
+        _finite_provider_request_ceiling.reset(token)
+
 
 class GatewayAgent:
     """Gateway-backed stand-in for ``run_agent.AIAgent`` (constructed at the same call site)."""
