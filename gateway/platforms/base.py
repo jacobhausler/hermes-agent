@@ -22,6 +22,7 @@ from hermes_dir_acl import make_user_dir, unusable_dir_remedy
 from gateway.platforms.base_log_safety import _log_safe_path, describe_proxy_error, env_proxy_for_redaction, safe_proxy_url_for_log, safe_url_for_log
 from gateway.platforms.base_image_sniff import _looks_like_image
 from gateway.platforms.base_media_flags import pad_inline_flags
+from gateway.platforms.base_reply_media import scan_reply_media
 from gateway.platforms.base_kanban_media import _kanban_attachment_roots, _kanban_board_db_paths
 from gateway.runtime_footer import footer_onto_photo_caption, send_footer_unless_captioned
 from gateway.platforms.session_model import _SessionModelSettingsMixin
@@ -3452,10 +3453,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         if eph_ttl > 0 and result.success and result.message_id:
             self._schedule_ephemeral_delete(event.source.chat_id, result.message_id, eph_ttl)
 
-    def _media_delivery_scope(self, source: Optional[SessionSource]):
+    def _media_delivery_scope(self, source: Optional[SessionSource]) -> contextlib.AbstractContextManager:
         """Routed home + terminal policy for post-handler text, media and error delivery;
         a no-op without a runner or outside multiplexing."""
-        resolve = getattr(self.gateway_runner, "_media_delivery_scope_for_source", None)
+        resolve: Optional[Callable[[SessionSource], contextlib.AbstractContextManager]] = getattr(
+            self.gateway_runner, "_media_delivery_scope_for_source", None)
         if not callable(resolve) or source is None:
             return contextlib.nullcontext()
         try:
@@ -4242,22 +4244,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         # Captured before extract_media strips it: images then go via send_document (no recompression).
         force_document = "[[as_document]]" in response
         pre_extract = response
-        # The handler's routed profile scope is gone by now; Docker MEDIA translation and the
-        # bare-path validator infer the sandbox from the ACTIVE profile (#109024).
+        # Rebind the routed home after the handler; its path policy follows the worker (#109024).
         with self._media_delivery_scope(event.source):
-            media_files, response = self.extract_media(response)
-            media_files = self.filter_media_delivery_paths(media_files, session_key=session_key)
-            images, text_content = self.extract_images(response)
-            # Strip any remaining internal directives from message body (fixes #1561). _strip_media_directives
-            # shares MEDIA_TAG_CLEANUP_RE, so a MEDIA: tag with an unknown extension is intentionally left in
-            # the body for extract_local_files below to pick up rather than silently dropped (#34517).
-            text_content = _strip_media_directives(text_content).strip()
-            if images:
-                logger.info("[%s] extract_images found %d image(s) in response (%d chars)", self.name, len(images), len(response))
-            local_files = []
-            if not is_ephemeral_response:
-                local_files, text_content = self.extract_local_files(text_content)
-                local_files = self.filter_local_delivery_paths(local_files, session_key=session_key)
+            media_files, images, local_files, text_content, response = await scan_reply_media(
+                self, response, session_key, ephemeral=is_ephemeral_response)
             from gateway.platforms.docker_media_paths import hand_back_unreadable_media
             await hand_back_unreadable_media([p for p, _ in media_files] + local_files)
         history = (await self._bounded_history_media_paths_for_session(session_key)

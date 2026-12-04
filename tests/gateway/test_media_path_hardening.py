@@ -1,11 +1,16 @@
 """Media delivery hardening: $HOME denylist root, backslash terminator, NUL paths."""
 
+import asyncio
+import threading
 from pathlib import Path
 
 import pytest
 
+from gateway.config import Platform, PlatformConfig
 from gateway.platforms import base
-from gateway.platforms.base import MEDIA_TAG_CLEANUP_RE, BasePlatformAdapter
+from gateway.platforms.base import MEDIA_TAG_CLEANUP_RE, BasePlatformAdapter, SendResult
+from gateway.platforms.event import MessageEvent, SessionSource
+from gateway.session_ingress import deliver_response
 
 BS = chr(92)
 
@@ -175,3 +180,81 @@ def test_quoted_tilde_nul_tag_is_removed_from_the_caption():
         media, cleaned = BasePlatformAdapter.extract_media(text)
         assert media == []
         assert cleaned == "ok"
+
+
+class _DeliverySink(BasePlatformAdapter):
+    def __init__(self):
+        super().__init__(PlatformConfig(enabled=True), Platform.DISCORD)
+        self.replies = []
+        self.documents = []
+
+    async def connect(self, **kwargs):
+        return True
+
+    async def disconnect(self):
+        return None
+
+    async def get_chat_info(self, chat_id):
+        return {"id": chat_id}
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None):
+        self.replies.append((chat_id, content))
+        return SendResult(success=True, message_id="reply")
+
+    async def send_document(self, chat_id, file_path, caption=None, file_name=None, reply_to=None, metadata=None, **kwargs):
+        self.documents.append((chat_id, file_path, Path(file_path).read_text()))
+        return SendResult(success=True, message_id="document")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tagged", [False, True], ids=["bare", "tagged"])
+async def test_held_media_resolution_does_not_stall_another_reply(tmp_path, monkeypatch, tagged):
+    real_home, _ = _rehomed_profile(tmp_path, monkeypatch, strict=False)
+    allowed = Path(_fixture(real_home / "out" / "report.txt"))
+    denied = Path(_fixture(real_home / ".ssh" / "synthetic.txt"))
+    sink = _DeliverySink()
+    loop = asyncio.get_running_loop()
+    entered, release, peer_replied = (threading.Event() for _ in range(3))
+    wake_peer = asyncio.Event()
+    peer_completed_while_held = []
+    resolve = Path.resolve
+
+    def held_resolve(path, *args, **kwargs):
+        if path == allowed and not entered.is_set():
+            entered.set()
+            assert release.wait(5), "test did not release media resolution"
+        return resolve(path, *args, **kwargs)
+
+    def release_after_peer():
+        try:
+            if entered.wait(3):
+                loop.call_soon_threadsafe(wake_peer.set)
+                peer_completed_while_held.append(peer_replied.wait(2))
+        finally:
+            release.set()
+            loop.call_soon_threadsafe(wake_peer.set)
+
+    def event(chat_id):
+        return MessageEvent(text="send it", source=SessionSource(platform=Platform.DISCORD, chat_id=chat_id))
+
+    async def peer():
+        await wake_peer.wait()
+        sent = await deliver_response(sink, event("peer"), "peer", "independent reply")
+        peer_replied.set()
+        return sent
+
+    monkeypatch.setattr(Path, "resolve", held_resolve)
+    arbiter = threading.Thread(target=release_after_peer, daemon=True)
+    arbiter.start()
+    prefix = "MEDIA:" if tagged else ""
+    try:
+        sent = await asyncio.wait_for(asyncio.gather(
+            peer(), deliver_response(sink, event("files"), "files", f"Report:\n{prefix}{allowed}\n{prefix}{denied}"),
+        ), timeout=8)
+    finally:
+        release.set()
+        arbiter.join(timeout=1)
+
+    assert sent == [True, True]
+    assert peer_completed_while_held == [True], "local file validation stalled an unrelated reply"
+    assert sink.documents == [("files", str(allowed.resolve()), allowed.read_text())]
