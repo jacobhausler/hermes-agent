@@ -258,15 +258,28 @@ def _should_yield_tick_to_fresh_gateway() -> tuple[str, str] | None:
     return skew
 
 
+def _clean_failure_error_text(text: str) -> str:
+    """Error text bounded and flattened for one-line delivery: strip the common exception
+    wrappers, collapse whitespace, and cap length so a multi-KB blob can't slow the regexes or
+    flood the notice."""
+    cleaned = re.sub(r"^(RuntimeError|Exception|ValueError|HTTPStatusError):\s*", "", text[:2000])
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().rstrip(".")
+    if len(cleaned) > 180:
+        cleaned = cleaned[:177].rstrip() + "..."
+    return cleaned
+
+
 def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     """One-line failure notice for chat delivery (full details stay in the run output).
 
-    Deterministic scheduler/script shapes are matched first (their text can contain "timed out"
-    and would otherwise be blamed on the model service); everything else goes through the shared
-    ``classify_api_error`` verdict and the copy table in ``scheduler_failure_copy``."""
+    Deterministic scheduler/script/storage shapes are matched first — their text contains
+    "timed out" or "locked" and would otherwise be blamed on the model service — and they retain
+    or name the real local cause. Everything else goes through the shared ``classify_api_error``
+    verdict and the copy table in ``scheduler_failure_copy``."""
     from cron.scheduler_failure_copy import (
         classify_cron_failure_reason, generic_failure_notice, inactivity_notice,
-        provider_failure_notice, script_timeout_notice)
+        is_storage_contention, provider_failure_notice, script_timeout_notice,
+        storage_contention_notice)
 
     job_name = job.get("name") or job.get("id") or "cron job"
     job_id = job.get("id") or job_name
@@ -286,6 +299,14 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     if re.search(r"idle for \d+s\s*\(limit \d+s\)", lower):
         return inactivity_notice(job_name, job_id)
 
+    # Local state.db write contention (see ``is_storage_contention``): the class name ends in
+    # "Timeout" and the text says "locked", so provider classification invents a model-service
+    # timeout and a failed fallback for a failure that never reached the network. Matched before
+    # the no_agent gate too — script jobs hit the same lock — and the actual error text is kept
+    # in the notice because the raw message names the patience window.
+    if is_storage_contention(text):
+        return storage_contention_notice(job_name, job_id, _clean_failure_error_text(text))
+
     # no_agent jobs never reach a model, so provider errors are structurally impossible for them:
     # gate on job MODE before classifying, or a script's own wording ("429", "timed out") would
     # blame the wrong subsystem.
@@ -296,12 +317,7 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
         if notice is not None:
             return notice
 
-    # Strip exception wrappers; bound input first so a multi-KB blob can't slow the regexes.
-    cleaned = re.sub(r"^(RuntimeError|Exception|ValueError|HTTPStatusError):\s*", "", text[:2000])
-    cleaned = re.sub(r"\s+", " ", cleaned).strip().rstrip(".")
-    if len(cleaned) > 180:
-        cleaned = cleaned[:177].rstrip() + "..."
-    message = generic_failure_notice(job_name, job_id, cleaned)
+    message = generic_failure_notice(job_name, job_id, _clean_failure_error_text(text))
 
     # Import-class failures (#95294 part 3): a long-lived gateway whose checkout was updated
     # underneath it (interrupted `hermes update`, manual git pull) serves MIXED modules and every
