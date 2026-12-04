@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import ConfigDict, Field, RootModel
 
 from .base import JsonValue, Params, Result
 from .common import McpServerStatus, OpenModel, PlanGauge, ProfileParams, ProjectRef, Usage
@@ -42,11 +42,21 @@ class AdmissionStatus(Result):
     execution_generation: int | None
 
 
-class PromptReceiptParams(Params):
+class _PromptReceiptTarget(Params):
     session_id: str
-    admission_id: str | None = None
-    input_id: str | None = None
     include_result: bool | None = None
+
+
+class PromptReceiptByAdmissionParams(_PromptReceiptTarget):
+    admission_id: str = Field(min_length=1)
+
+
+class PromptReceiptByInputParams(_PromptReceiptTarget):
+    input_id: str = Field(min_length=1)
+
+
+class PromptReceiptParams(RootModel[PromptReceiptByAdmissionParams | PromptReceiptByInputParams]):
+    model_config = ConfigDict(defer_build=True)
 
 
 class PromptReceiptResult(AdmissionStatus):

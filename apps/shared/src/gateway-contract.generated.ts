@@ -4802,11 +4802,16 @@ export interface CanonicalShellExecParams {
   command: string
   profile?: string | null
 }
-export interface PromptReceiptParams {
+export type PromptReceiptParams = PromptReceiptByAdmissionParams | PromptReceiptByInputParams
+export interface PromptReceiptByAdmissionParams {
   session_id: string
-  admission_id?: string | null
-  input_id?: string | null
   include_result?: boolean | null
+  admission_id: string
+}
+export interface PromptReceiptByInputParams {
+  session_id: string
+  include_result?: boolean | null
+  input_id: string
 }
 /** ``result`` / ``usage``: the structured turn result committed at settlement, only with ``include_result`` on a terminal admission that saved one. */
 export interface PromptReceiptResult {

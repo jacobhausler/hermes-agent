@@ -927,16 +927,10 @@ class AuthorityConnection:
         return result
 
     async def receipt(self, ref, params):
-        by_input = 'input_id' in params
-        if by_input == ('admission_id' in params):
-            raise AuthorityRefusal('invalid_params')
-        key = params['input_id' if by_input else 'admission_id']
-        if not isinstance(key, str) or not key:
-            raise AuthorityRefusal('invalid_params')
-        if by_input:
-            receipt = await self.authority.receipt(self.actor, ref, None, input_id=key)
+        if 'input_id' in params:
+            receipt = await self.authority.receipt(self.actor, ref, None, input_id=params['input_id'])
         else:
-            receipt = await self.authority.receipt(self.actor, ref, key)
+            receipt = await self.authority.receipt(self.actor, ref, params['admission_id'])
         out = asdict(receipt)
         if params.get('include_result') is True and receipt.status == 'terminal':
             # The exact structured result the turn committed with settlement (`finish_result`):

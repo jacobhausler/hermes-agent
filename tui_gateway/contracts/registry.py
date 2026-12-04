@@ -12,7 +12,7 @@ import logging
 import os
 from dataclasses import dataclass
 
-from pydantic import ValidationError
+from pydantic import RootModel, ValidationError
 
 from .base import Params, Payload, Result
 
@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class MethodContract:
     name: str
-    params: type[Params]
+    params: type[Params | RootModel]
     result: type[Result]
     doc: str = ""
 
@@ -88,7 +88,7 @@ def method(name: str, *, params: type[Params], result: type[Result], doc: str = 
     return entry
 
 
-def canonical_method(name: str, *, params: type[Params], result: type[Result], doc: str = "") -> MethodContract:
+def canonical_method(name: str, *, params: type[Params | RootModel], result: type[Result], doc: str = "") -> MethodContract:
     entry = MethodContract(name, params, result, doc)
     _declare(CANONICAL_METHODS, entry)
     return entry
@@ -160,9 +160,18 @@ def canonical_param_problems(contract: MethodContract, params: dict) -> list[str
     except ValidationError as exc:
         # Shared methods preserve handler-owned missing-field/permission refusals,
         # while refusing malformed values before the handler indexes them.
-        return [".".join(str(p) for p in err.get("loc", ())) or "params" for err in exc.errors()
-                if (err.get("type") != "missing" if contract.name in METHODS
-                    else err.get("type") in ("extra_forbidden", "missing"))]
+        paths = []
+        root_model = issubclass(contract.params, RootModel)
+        shared = contract.name in METHODS
+        for err in exc.errors():
+            kind, loc = err["type"], err["loc"]
+            if root_model:
+                # Closed root alternatives prepend their branch name, not a wire field.
+                loc = loc[1:]
+            elif (shared and kind == "missing") or (not shared and kind not in ("extra_forbidden", "missing")):
+                continue
+            paths.append(".".join(map(str, loc)) or "params")
+        return list(dict.fromkeys(paths))
     return []
 
 

@@ -820,11 +820,9 @@ class SessionAuthority:
         if input_id is None:
             row = admission_row(admissions.get(admission_id=admission_id))
         else:
-            # A lost submit acknowledgement leaves only the identity the caller sent.
-            # Never search other principals or sessions for the same input ID.
             row = admission_row(await asyncio.to_thread(admissions.find, principal_id=actor.subject,
                                                         session_id=ref.session_id, request_id=input_id))
-            self.authorize(actor, ref, 'session:submit')  # the session may have retired during the read
+            self.authorize(actor, ref, 'session:submit')
         if row is None or row['target_session_id'] != ref.session_id:
             raise AuthorityRefusal('not_found')
         from gateway.owner_identity import same_owner

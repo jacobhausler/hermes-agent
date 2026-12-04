@@ -1,5 +1,5 @@
-"""A caller can recover its own exact submission receipt without submitting again."""
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -7,6 +7,34 @@ from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_controls import AuthorityConnection
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import storage_handle
+
+
+@pytest.mark.asyncio
+async def test_invalid_receipt_selectors_do_not_adopt_unloaded_session(tmp_path, monkeypatch):
+    from gateway import session_local_adoption
+
+    adopt = AsyncMock()
+    monkeypatch.setattr(session_local_adoption, 'adopt_before_restore', adopt)
+    with storage_handle(tmp_path) as store:
+        seed_session(store, 'unloaded', 'test')
+        epoch = store.runtime.begin_epoch(instance_id='owner')
+        authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id='p',
+                                     instance_id='owner', epoch=epoch, persistence=store)
+        viewer = AuthorityConnection(authority, object(), {
+            'user_id': 'alice', 'profile_id': 'p', 'instance_id': 'owner',
+            'capabilities': ['session:read', 'session:submit'],
+        })
+        try:
+            for selectors in ({}, {'input_id': ''}, {'input_id': None}, {'admission_id': ''},
+                              {'admission_id': None}, {'input_id': 123},
+                              {'input_id': 'input', 'admission_id': 'admission'},
+                              {'input_id': 'input', 'admission_id': None}):
+                bad = await viewer.dispatch({'id': 1, 'method': 'prompt.receipt',
+                                             'params': {'session_id': 'unloaded', **selectors}})
+                assert bad['error']['message'] == 'invalid_params', bad
+            adopt.assert_not_awaited()
+        finally:
+            await viewer.close()
 
 
 @pytest.mark.asyncio
