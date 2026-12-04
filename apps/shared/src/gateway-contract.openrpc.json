@@ -33839,15 +33839,11 @@
         "title": "PromptCancelParams",
         "type": "object"
       },
-      "PromptReceiptParams": {
+      "PromptReceiptByAdmissionParams": {
         "additionalProperties": false,
         "properties": {
           "session_id": {
             "title": "Session Id",
-            "type": "string"
-          },
-          "admission_id": {
-            "title": "Admission Id",
             "type": "string"
           },
           "include_result": {
@@ -33861,14 +33857,62 @@
             ],
             "default": null,
             "title": "Include Result"
+          },
+          "admission_id": {
+            "minLength": 1,
+            "title": "Admission Id",
+            "type": "string"
           }
         },
         "required": [
           "session_id",
           "admission_id"
         ],
-        "title": "PromptReceiptParams",
+        "title": "PromptReceiptByAdmissionParams",
         "type": "object"
+      },
+      "PromptReceiptByInputParams": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "include_result": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Include Result"
+          },
+          "input_id": {
+            "minLength": 1,
+            "title": "Input Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "input_id"
+        ],
+        "title": "PromptReceiptByInputParams",
+        "type": "object"
+      },
+      "PromptReceiptParams": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/PromptReceiptByAdmissionParams"
+          },
+          {
+            "$ref": "#/components/schemas/PromptReceiptByInputParams"
+          }
+        ],
+        "title": "PromptReceiptParams"
       },
       "PromptReceiptResult": {
         "additionalProperties": false,
@@ -50904,7 +50948,7 @@
     },
     {
       "name": "prompt.receipt",
-      "summary": "Current receipt of one admission the caller submitted (or controls).",
+      "summary": "Current receipt by admission ID, or by the caller's own input ID. Supply exactly one.",
       "params": [
         {
           "name": "params",

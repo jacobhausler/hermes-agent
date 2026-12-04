@@ -814,9 +814,15 @@ class SessionAuthority:
             logging.getLogger(__name__).exception(
                 'Releasing refused attachments of request %s failed', request.request_id)
 
-    async def receipt(self, actor, ref, admission_id):
+    async def receipt(self, actor, ref, admission_id, *, input_id=None):
         self.authorize(actor, ref, 'session:submit')
-        row = admission_row(authority_persistence(self).admissions.get(admission_id=admission_id))
+        admissions = authority_persistence(self).admissions
+        if input_id is None:
+            row = admission_row(admissions.get(admission_id=admission_id))
+        else:
+            row = admission_row(await asyncio.to_thread(admissions.find, principal_id=actor.subject,
+                                                        session_id=ref.session_id, request_id=input_id))
+            self.authorize(actor, ref, 'session:submit')
         if row is None or row['target_session_id'] != ref.session_id:
             raise AuthorityRefusal('not_found')
         from gateway.owner_identity import same_owner
@@ -826,7 +832,7 @@ class SessionAuthority:
         with live.event_stream.lock:
             # Read after the row: a terminal row whose completion is not yet published reads as
             # its claim, so a receipt poller never replays events that lack the completion frame.
-            row = live.settling.get(admission_id, row)
+            row = live.settling.get(row['admission_id'], row)
         return self._receipt(row)
 
     async def cancel_queued(self, actor, ref, admission_id):
