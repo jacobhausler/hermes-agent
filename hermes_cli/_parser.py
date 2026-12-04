@@ -300,6 +300,8 @@ def _build_chat_parser(subparsers) -> argparse.ArgumentParser:
         "hooks_auto_accept: in config.yaml)."))
     inherited(chat_parser, "--checkpoints", action="store_true", default=SUPPRESS,
               help="Enable filesystem checkpoints before destructive file operations (use /rollback to restore)")
+    add("--max-provider-requests", type=int, default=None, metavar="N",
+        help="Hard provider request limit for a finite gateway query.")
     add("--max-turns", type=int, default=None, metavar="N",
         help="Maximum tool-calling iterations per conversation turn (default: unlimited, or agent.max_turns in config)")
     add("--run-budget", type=float, default=None, metavar="SECONDS", dest="run_budget", help=(

@@ -11938,6 +11938,18 @@
             "default": false,
             "title": "Clarify Batch",
             "type": "boolean"
+          },
+          "max_provider_requests": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Provider Requests"
           }
         },
         "required": [

@@ -5453,6 +5453,7 @@ export interface CanonicalSubmitParams {
   api_text?: string | null
   model_override?: CanonicalModelOverride | null
   clarify_batch?: boolean
+  max_provider_requests?: number | null
 }
 export interface CanonicalAttachment {
   path: string

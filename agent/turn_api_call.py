@@ -88,6 +88,8 @@ def perform_api_call(
         nonlocal thinking_spinner
         thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
 
+    from agent.provider_request_ceiling import require_supported_route
+    require_supported_route(agent)
     _use_streaming = _should_stream(agent)
 
     def _perform_api_call(next_api_kwargs):

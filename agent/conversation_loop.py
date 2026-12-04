@@ -1571,6 +1571,10 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
             if _run_phase(handle_api_interrupt, agent, s).action == "break":
                 return None
         except Exception as api_error:
+            _provider_ceiling = getattr(agent, '_provider_request_ceiling', None)
+            if _provider_ceiling is not None and _provider_ceiling.denied:
+                s.failed, s._turn_exit_reason = True, _provider_ceiling.failure_reason
+                return _finalize_from_state(agent, s)
             _ae = _run_phase(handle_api_error, agent, s, api_error=api_error)
             if _ae.action == "return":
                 return _ae.result
@@ -1715,6 +1719,12 @@ def _run_conversation_turn(
         max_compression_attempts=getattr(agent, "max_compression_attempts", 3),
         **{f.name: getattr(_ctx, f.name.lstrip("_")) for f in fields(_LoopState) if f.name in _CTX_FIELDS},
     )
+    from agent.provider_request_ceiling import ProviderRequestCeilingReached, require_supported_route
+    try:
+        require_supported_route(agent, moa=bool(s.moa_config))
+    except ProviderRequestCeilingReached as exc:
+        s.failed, s._turn_exit_reason = True, str(exc)
+        return _finalize_from_state(agent, s)
     if (early_result := _turn_without_loop(agent, s, _ctx.plugin_block_message)) is not None:
         return early_result
 
@@ -1813,6 +1823,11 @@ def run_conversation(
     agent._turn_user_intervened = False
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
+    from gateway.session_finite import provider_request_ceiling_for_turn
+    from agent.provider_request_ceiling import REASON
+    request_ceiling = provider_request_ceiling_for_turn()
+    _previous_ceiling = getattr(agent, '_provider_request_ceiling', None)
+    agent._provider_request_ceiling = request_ceiling
     with native_turn_images(user_message):
         try:
             result = _run_conversation_turn(
@@ -1833,10 +1848,17 @@ def run_conversation(
                 prelude=prelude,
             )
         finally:
+            agent._provider_request_ceiling = _previous_ceiling
             end_voice_turn_route(agent)
             # Every turn exit (early returns included): a machine session stops warming; a chat a
             # person types into keeps its budget of keep-alives while idle (prompt_cache_lifecycle).
             end_turn_prompt_cache_warming(agent)
+    if request_ceiling is not None and request_ceiling.denied:
+        from agent.turn_failure_copy import stamp_failure
+        reason = request_ceiling.failure_reason
+        stamp_failure(result, reason, False)
+        result.update(failed=True, completed=False, turn_exit_reason=reason,
+                      error='Provider request ceiling cannot run on this route.' if reason != REASON else 'Provider request ceiling reached before send.')
     fence_result_reply(result)
     # Joined before settle_held_final so a held transform sees the lead, unless a collapsed partial already ran it.
     from agent.primary_auth_fallback import lead_failed_turn_with_primary_auth

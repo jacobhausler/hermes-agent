@@ -84,6 +84,10 @@ class _Turn:
         self._shown, self._spoken = [], []
 
 
+from contextvars import ContextVar
+
+_finite_provider_request_ceiling = ContextVar("finite_provider_request_ceiling", default=None)
+
 class GatewayAgent:
     """Gateway-backed stand-in for ``run_agent.AIAgent`` (constructed at the same call site)."""
 
@@ -693,8 +697,13 @@ class GatewayAgent:
         staged = self._pending_cli_user_message
         if isinstance(staged, dict) and staged.get("display_kind"):
             params["display_kind"] = staged["display_kind"]
+        cap = _finite_provider_request_ceiling.get()
         if getattr(self, "_finite", False):
             params["finite"] = True
+            if cap is not None:
+                params["max_provider_requests"] = cap
+        elif cap is not None:
+            raise ValueError("provider request ceiling requires a finite gateway admission")
         if self.clarify_callback is not None:
             # Main's batch panel answers the clarify tool's whole question set (one ``clarify`` request).
             params["clarify_batch"] = True
