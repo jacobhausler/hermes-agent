@@ -162,6 +162,21 @@ class TestExtractCacheBustingConfig:
         assert sig({}) == sig({"compression": {"threshold_tokens": default_cap}}) == default_cap
         assert sig({"compression": {"threshold_tokens": other_cap}}) == other_cap != sig({})
 
+    def test_agent_bot_mode_protocol_toggle_busts_cache(self):
+        """``agent.bot_mode_protocol`` is baked at agent init (agent_init), so a mid-gateway edit must
+        rebuild the cached agent: the value enters the extraction, absent-vs-flipped changes the
+        signature, and an explicit default does not (matches ``test_explicit_cap_differs_from_absent``)."""
+        from gateway.run import GatewayRunner
+
+        assert ("agent", "bot_mode_protocol") in GatewayRunner._CACHE_BUSTING_CONFIG_KEYS
+        runtime = {"api_key": "***", "base_url": "u", "provider": "p"}
+        extracted = lambda cfg: GatewayRunner._extract_cache_busting_config(cfg)["agent.bot_mode_protocol"]
+        assert extracted({}) is extracted({"agent": {"bot_mode_protocol": True}}) is True
+        assert extracted({"agent": {"bot_mode_protocol": False}}) is False
+        sig = lambda cfg: GatewayRunner._agent_config_signature(
+            "m", runtime, [], "", cache_keys=GatewayRunner._extract_cache_busting_config(cfg))
+        assert sig({"agent": {"bot_mode_protocol": False}}) != sig({})
+
     def test_legacy_checkpoints_bool_carries_defaults_for_the_other_keys(self):
         """`checkpoints: true` builds the agent with DEFAULT_CONFIG's limits (`_checkpoint_agent_kwargs`), so
         migrating to `checkpoints: {enabled: true}` must not change the signature."""
