@@ -528,6 +528,23 @@ class SharedMetricsStore:
                 yield connection
 
     def _ensure_schema(self) -> None:
+        # The version alone predates the additive send and consent schema.
+        # Check the complete warm shape in one read snapshot before asking for a writer.
+        with self._connection(busy_timeout_ms=_SCHEMA_BUSY_TIMEOUT_MS) as connection:
+            connection.execute("BEGIN")
+            tables = {row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_schema WHERE type = 'table'"
+            )}
+            if {"telemetry_state", "counter_aggregates", "package_outbox",
+                "send_consent_windows", "consent_marks"} <= tables:
+                schema_row = connection.execute(
+                    "SELECT value FROM telemetry_state WHERE key = 'schema_version'"
+                ).fetchone()
+                columns = {row["name"] for row in connection.execute("PRAGMA table_info(package_outbox)")}
+                if (schema_row is not None and schema_row["value"] == _STORE_SCHEMA_VERSION
+                        and all(column in columns for column, _ in _SEND_COLUMNS)):
+                    return
+
         # Serialize first-run creation and upgrades across Hermes processes.
         with self._write(busy_timeout_ms=_SCHEMA_BUSY_TIMEOUT_MS) as connection:
             connection.execute(_CREATE_TELEMETRY_STATE_SQL)

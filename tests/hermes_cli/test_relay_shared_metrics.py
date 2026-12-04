@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
@@ -163,6 +164,17 @@ def _record_client_active_in_process(
     store = SharedMetricsStore(Path(database_path), Path(outbox_directory))
     start_barrier.wait()
     store.record_client_active(_resource())
+
+
+def test_current_store_opens_while_another_connection_holds_writer(tmp_path, monkeypatch):
+    database = tmp_path / "metrics.sqlite3"
+    outbox = tmp_path / "outbox"
+    SharedMetricsStore(database, outbox).record_model_call(_dimensions(), _resource())
+    monkeypatch.setattr(shared_metrics_module, "_SCHEMA_BUSY_TIMEOUT_MS", 20)
+    with closing(sqlite3.connect(database)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        reopened = SharedMetricsStore(database, outbox)
+        assert [row["value"] for row in reopened.counter_snapshot()] == [1]
 
 
 def test_model_call_counter_survives_restart_and_exports_only_new_deltas(tmp_path):
