@@ -21,6 +21,7 @@ from hermes_constants import (
 
 from agent.model_metadata import CHARS_PER_TOKEN
 from agent.runtime_cwd import resolve_agent_cwd
+from agent.skill_manifest_batch import FreshCatalogReads
 from agent.skill_utils import (
     EXCLUDED_SKILL_DIRS, SKILL_PROMPT_DESC_LIMIT, SKILL_SUPPORT_DIRS,
     TIER_LOCAL, clip_skill_description, extract_skill_conditions, extract_skill_description,
@@ -1105,7 +1106,7 @@ def clear_skills_system_prompt_cache(*, clear_snapshot: bool = False) -> None:
         logger.debug("Could not remove skills prompt snapshot: %s", e)
 
 
-def _build_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
+def _scan_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
     """File-signature manifest of every SKILL.md and DESCRIPTION.md."""
     manifest: dict[str, list[int]] = {}
     skills_dir_str = str(skills_dir)
@@ -1122,6 +1123,9 @@ def _build_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
             except OSError:
                 pass
     return manifest
+
+
+_build_skills_manifest = FreshCatalogReads(_scan_skills_manifest).read
 
 
 def _load_skills_snapshot(skills_dir: Path, manifest: Optional[dict] = None) -> Optional[dict]:

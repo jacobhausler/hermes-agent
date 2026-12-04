@@ -138,6 +138,25 @@ def test_without_the_verb_a_continuing_session_keeps_its_stored_prompt(profile):
     assert second == first  # main's contract: the stored bytes are replayed until /new
 
 
+@pytest.mark.parametrize("hook_name", ["on_session_start", "pre_llm_call"])
+def test_first_turn_sees_a_skill_installed_by_a_turn_hook(profile, monkeypatch, hook_name):
+    from hermes_cli import lifecycle
+
+    srv, home, _ = profile
+    invoke = lifecycle.invoke_hook
+
+    def install_skill(event, **kwargs):
+        if event == hook_name and kwargs.get("session_id") == "chat-hook-catalog":
+            _skill(home, "incident-triage", "Triage incidents.")
+        return invoke(event, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "invoke_hook", install_skill)
+    _, first = _turn(srv, home, "chat-hook-catalog", "hello", [])
+    assert "- deploy-runbook:" in first and "incident-triage" not in first
+    note = _user_texts(srv.main_requests()[-1])[-1]
+    assert "Now available" in note and "incident-triage" in note
+
+
 def test_the_verb_makes_the_next_turn_adopt_soul_skills_and_project_files_once(profile, monkeypatch, capsys):
     from run_agent import AIAgent
 
