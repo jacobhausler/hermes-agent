@@ -1170,8 +1170,8 @@ class SessionAuthority:
                 await apply_pending_workspace(self, ref, live)
                 await apply_deferred_pick(self, ref, live)
             if first is not None and live.source.platform == Platform.LOCAL:
-                from gateway.session_local_recovery import restore_local_session
-                restore_local_session(self, ref.session_id)
+                from gateway.session_local_recovery import restore_local_claim
+                await restore_local_claim(self, ref.session_id, live)
                 if first['request_id'].startswith('hosted:'):
                     from gateway.session_hosted_transport import check_remote_hosted_admission
                     if not await asyncio.to_thread(check_remote_hosted_admission, self, ref, first):

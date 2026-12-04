@@ -1,6 +1,7 @@
 """Cancelling a queued admission settles every observer kind in the authority, not per caller."""
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -107,7 +108,7 @@ async def test_hosted_head_cancelled_during_preclaim_does_not_let_successor_skip
     from gateway.config import Platform
 
     db, authority = _authority(tmp_path, monkeypatch, platform=Platform.LOCAL)
-    monkeypatch.setattr(session_local_recovery, 'restore_local_session', lambda authority, sid: None)
+    monkeypatch.setattr(session_local_recovery, 'restore_local_claim', AsyncMock())
     validated, executed = [], []
     head_checking, release_head = threading.Event(), threading.Event()
 
@@ -156,7 +157,7 @@ async def test_head_cancelled_after_its_last_preclaim_check_does_not_hand_the_cl
     from gateway.config import Platform
 
     db, authority = _authority(tmp_path, monkeypatch, platform=Platform.LOCAL)
-    monkeypatch.setattr(session_local_recovery, 'restore_local_session', lambda authority, sid: None)
+    monkeypatch.setattr(session_local_recovery, 'restore_local_claim', AsyncMock())
     monkeypatch.setattr(session_local_recovery, 'reopen_local_session', lambda authority, ref: None)
     validated, executed = [], []
     claim_waiting, head_cancelled = threading.Event(), threading.Event()

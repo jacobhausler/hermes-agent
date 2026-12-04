@@ -8,6 +8,7 @@ from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource, _session_key_namespace
 from gateway.session_contract import SessionRef
 from gateway.session_persistence import authority_persistence
+from gateway.session_runtime_workers import track_mutation
 from persistence.authority.bindings import local_session_id
 from persistence.core.errors import AuthorityRefusal
 
@@ -238,6 +239,24 @@ def prepare_local_session(authority, sid, *, catch_up=True):
 def restore_local_session(authority, sid):
     prepared = prepare_local_session(authority, sid)
     return publish_local_session(authority, sid, prepared)
+
+
+async def restore_local_claim(authority, sid, live):
+    """Validate the ready route off the loop under the caller's claim and mutation gates."""
+    worker = track_mutation(authority, asyncio.to_thread(prepare_local_session, authority, sid, catch_up=False))
+    try:
+        prepared = await asyncio.shield(worker)
+    except _CatchUpPending:
+        prepared = None
+    authority._require_admission_open()
+    if authority.sessions.get(sid) is not live:
+        raise AuthorityRefusal('storage_unavailable')
+    if prepared is not None:
+        receipt, _, route, entry, _ = prepared
+        if _route_already_restored(authority.runner.session_store, route, entry.session_id, receipt['lineage']):
+            return publish_local_session(authority, sid, prepared)
+    # A changed route or pending catch-up is not the ready-route fast path.
+    return restore_local_session(authority, sid)
 
 
 def publish_local_session(authority, sid, prepared, *, route_proof=None):
