@@ -213,12 +213,13 @@ def local_receipt_ids(holder):
             _BOOT_RECEIPTS_SQL, (POLICY_PREFIX + '%', start, CLOSE_PREFIX, start))]
 
 
-def end_idle_local_session(holder, *, epoch, session_id, target_id, reason):
+def end_idle_local_session(holder, *, epoch, session_id, target_id, reason, close_record=None):
     """Stamp ``ended_at`` on *target_id* only while the logical *session_id*'s FIFO is idle.
 
     The idle check and the stamp share one owner write txn, so an admission committed first keeps
     the row open; one committed after is reopened by the drain (``reopen_local_session``)."""
     from ..conversation._store.sessions import _end_and_bump
+    from ._runtime_ends import delete_matching_close
     def write(conn):
         _epoch(conn, epoch)
         if conn.execute("SELECT 1 FROM session_admissions WHERE target_session_id=? AND status IN ('queued','started','unknown')",
@@ -227,8 +228,11 @@ def end_idle_local_session(holder, *, epoch, session_id, target_id, reason):
         if conn.execute("SELECT 1 FROM worker_executions WHERE session_id IN (?,?) AND status IN ('registered','running','unknown')",
                         (session_id, target_id)).fetchone():
             return 0
-        return _end_and_bump(holder, conn, 'UPDATE sessions SET ended_at=?, end_reason=? WHERE id=? AND ended_at IS NULL',
-                             (time.time(), reason, target_id), target_id, reason)
+        stamped = _end_and_bump(holder, conn, 'UPDATE sessions SET ended_at=?, end_reason=? WHERE id=? AND ended_at IS NULL',
+                               (time.time(), reason, target_id), target_id, reason)
+        if stamped and close_record is not None:
+            delete_matching_close(conn, session_id, close_record)
+        return stamped
     return holder._execute_write(write)
 
 

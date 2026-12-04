@@ -289,8 +289,10 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
             meta[RECEIPT_PREFIX + sid] = receipt
         return ReservedBinding(binding=_to_binding(receipt), created=True)
 
-    def end_idle(self, *, epoch: int, session_id: SessionId, target_id: SessionId, reason: str) -> int:
+    def end_idle(self, *, epoch: int, session_id: SessionId, target_id: SessionId, reason: str,
+                 close_record: str | None = None) -> int:
         from ..conversation.transcript_store import advance_conversation_generation
+        from .mutation_commands import VIEWER_CLOSE_PREFIX
 
         state = self._state()
         authority = state.snapshot
@@ -304,6 +306,9 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
             return 0
         row.update(ended_at=datetime.now(UTC), end_reason=reason)
         advance_conversation_generation(self._backend, self._backend.scope, str(target_id), reason)
+        key = VIEWER_CLOSE_PREFIX + session_id
+        if close_record is not None and authority['meta'].get(key) == close_record:
+            del authority['meta'][key]
         return 1
 
     # ── reads ────────────────────────────────────────────────────────────

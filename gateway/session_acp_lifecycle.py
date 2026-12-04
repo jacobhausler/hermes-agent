@@ -33,7 +33,7 @@ def end_idle_acp_session(authority, session_id):
         return False
 
 
-def end_idle_viewer_session(authority, session_id, reason):
+def end_idle_viewer_session(authority, session_id, reason, close_record):
     """``session.detach {end_reason}`` from the last viewer: end *session_id*'s idle local row with the
     viewer's own reason (main's classic CLI ``end_session(sid, 'cli_close')`` and its switch reasons).
     ACP rows keep their own reason; a busy FIFO keeps the row open, as for ACP."""
@@ -46,10 +46,11 @@ def end_idle_viewer_session(authority, session_id, reason):
     except AuthorityRefusal:
         return False  # not a local session: nothing this verb may end
     if receipt.policy.get('source') == 'acp':
-        return end_idle_acp_session(authority, session_id)
+        reason = ACP_END_REASON
     try:
         return bool(store.bindings.end_idle(epoch=authority.epoch, session_id=session_id,
-                                            target_id=receipt.entry['session_id'], reason=reason))
+                                            target_id=receipt.entry['session_id'], reason=reason,
+                                            close_record=close_record))
     except (AuthorityRefusal, KeyError, TypeError):
         logging.getLogger(__name__).warning('local session %s not ended', session_id, exc_info=True)
         return False

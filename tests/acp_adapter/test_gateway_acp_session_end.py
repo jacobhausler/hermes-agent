@@ -48,6 +48,7 @@ async def test_last_viewer_or_shutdown_ends_only_idle_acp_sessions(tmp_path, mon
         reply = await connection.dispatch({'id': 1, 'method': 'session.resume',
                                            'params': {'session_id': ref.session_id}})
         assert 'result' in reply, reply
+        return reply['result']['subscription_id']
 
     try:
         acp, acp_row = create('acp', 'editor')
@@ -69,6 +70,16 @@ async def test_last_viewer_or_shutdown_ends_only_idle_acp_sessions(tmp_path, mon
         assert ended(acp_row) == (True, 'acp_disconnect')
         assert ended(gui_row) == (False, None), 'only ACP sessions end on disconnect'
         assert ended(busy_row) == (False, None)
+
+        explicit, explicit_row = create('acp', 'explicit-close')
+        client = viewer()
+        subscription = await resume(client, explicit)
+        detached = await client.dispatch({'id': 1, 'method': 'session.detach', 'params': {
+            'session_id': explicit.session_id, 'subscription_id': subscription, 'end_reason': 'cli_close',
+        }})
+        assert 'result' in detached, detached
+        assert ended(explicit_row) == (True, 'acp_disconnect')
+        assert db.runtime.viewer_close(explicit.session_id) is None
 
         # Gateway shutdown ends the ACP sessions nobody is viewing (never attached this run included).
         await settle_gateway_runtime(runner)

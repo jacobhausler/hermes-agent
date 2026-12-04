@@ -70,10 +70,11 @@ class SQLiteSessionBindingRepository:
         with refused():
             _local.reset_local_target(self._store.holder(), epoch=epoch, parent_session_id=parent_session_id, entry=dict(entry))
 
-    def end_idle(self, *, epoch: int, session_id: SessionId, target_id: SessionId, reason: str) -> int:
+    def end_idle(self, *, epoch: int, session_id: SessionId, target_id: SessionId, reason: str,
+                 close_record: str | None = None) -> int:
         with refused():
             return _local.end_idle_local_session(self._store.holder(), epoch=epoch, session_id=session_id,
-                                                 target_id=target_id, reason=reason)
+                                                 target_id=target_id, reason=reason, close_record=close_record)
 
     def bind_api(self, *, epoch: int, binding: NewApiBinding, gate: AdmissionGate = None, walked_from: SessionId | None = None) -> None:
         with refused():

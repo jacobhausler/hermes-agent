@@ -86,16 +86,19 @@ def _persist_close(holder, *, epoch, session_id, record):
     holder._execute_write(write)
 
 
+def delete_matching_close(conn, session_id, record):
+    from ..conversation._store.retirement import VIEWER_CLOSE_PREFIX as CLOSE_PREFIX
+    return conn.execute('DELETE FROM state_meta WHERE key=? AND value=?',
+                        (CLOSE_PREFIX + session_id, record)).rowcount
+
+
 def forget_persisted_close(holder, *, epoch, session_id, record):
     """Blocking: drop *session_id*'s stored close only if it is still exactly *record* (that close
     completed or was cancelled), and only while this authority owns the store. Returns whether a
     row went."""
-    from ..conversation._store.retirement import VIEWER_CLOSE_PREFIX as CLOSE_PREFIX
-
     def write(conn):
         _epoch(conn, epoch)
-        return conn.execute('DELETE FROM state_meta WHERE key=? AND value=?',
-                            (CLOSE_PREFIX + session_id, record)).rowcount
+        return delete_matching_close(conn, session_id, record)
     return bool(holder._execute_write(write))
 
 

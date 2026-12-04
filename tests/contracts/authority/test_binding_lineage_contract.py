@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 
 from persistence import SessionId
 from persistence.authority.bindings import local_session_id
@@ -166,6 +167,21 @@ def test_end_idle_stamps_only_an_idle_open_target(backend, scope_a):
     assert store_a.sessions.get(sid).end_reason == "acp_idle"
     assert store_a.bindings.end_idle(epoch=epoch, session_id=sid, target_id=sid, reason="acp_idle") == 0
     assert store_a.bindings.end_idle(epoch=epoch, session_id=sid, target_id=SessionId("missing"), reason="x") == 0
+
+
+@pytest.mark.parametrize('matches', [True, False])
+def test_end_idle_only_consumes_the_exact_viewer_close(backend, scope_a, matches):
+    store = backend.open(scope_a)
+    epoch, sid, _binding = _local(store)
+    record = 'matching-close' if matches else 'newer-close'
+    store.runtime.store_viewer_close(epoch, session_id=sid, record=record)
+    assert_refusal(lambda: store.bindings.end_idle(epoch=epoch - 1, session_id=sid, target_id=sid,
+                                                  reason='cli_close', close_record='matching-close'), 'stale_epoch')
+    assert store.runtime.viewer_close(sid) == record
+    assert store.bindings.end_idle(epoch=epoch, session_id=sid, target_id=sid,
+                                   reason='cli_close', close_record='matching-close') == 1
+    assert store.sessions.get(sid).end_reason == 'cli_close'
+    assert store.runtime.viewer_close(sid) == (None if matches else record)
 
 
 def test_target_has_history_counts_messages_and_children(backend, scope_a):

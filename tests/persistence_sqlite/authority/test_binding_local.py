@@ -126,7 +126,11 @@ def test_reset_target_is_one_write(store):
 
 def test_end_idle_is_one_write(store):
     seed(store, reserved(make_binding()))
-    assert_one_write(store, lambda: store.bindings.end_idle(epoch=1, session_id=SessionId(SID), target_id=SessionId(SID), reason="idle"))
+    sid = SessionId(SID)
+    store.runtime.store_viewer_close(1, session_id=sid, record='pending-close')
+    assert_one_write(store, lambda: store.bindings.end_idle(
+        epoch=1, session_id=sid, target_id=sid, reason='idle', close_record='pending-close'))
+    assert store.runtime.viewer_close(sid) is None
 
 
 # ── release_handed_off_receipts ───────────────────────────────────────────────
