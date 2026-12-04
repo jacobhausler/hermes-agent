@@ -9,6 +9,7 @@ from threading import Lock
 from typing import Generic, TypeVar
 
 T = TypeVar("T")
+_COALESCE_WAIT_S = 0.010
 
 
 @dataclass
@@ -43,7 +44,9 @@ class FreshCatalogReads(Generic[T]):
             return batch.done.result()
         try:
             if active is not None:
-                wait((active.done,))
+                # Use the prior scan only as a short coalescing window, not a dependency.
+                # On timeout, this batch still starts its own scan after all readers joined.
+                wait((active.done,), timeout=_COALESCE_WAIT_S)
                 with self._lock:
                     self._active[root] = batch
             value = self._scan(root)

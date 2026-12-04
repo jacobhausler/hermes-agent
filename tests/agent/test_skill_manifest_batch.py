@@ -16,7 +16,7 @@ def _skill(root, data):
     (root / "SKILL.md").write_text(data)
 
 
-def test_late_reader_sees_external_edit_and_different_root_can_finish(tmp_path, monkeypatch):
+def test_late_reader_sees_external_edit_before_slow_scan_finishes(tmp_path, monkeypatch):
     root, other = tmp_path / "main", tmp_path / "other"
     _skill(root, "old description")
     _skill(other, "other profile")
@@ -25,9 +25,9 @@ def test_late_reader_sees_external_edit_and_different_root_can_finish(tmp_path, 
     stock = prompt_builder._scan_skills_manifest
     before = stock(root)
 
-    def observe_wait(futures):
+    def observe_wait(futures, **kwargs):
         queued.set()
-        return wait(futures)
+        return wait(futures, **kwargs)
 
     def scan(path):
         items = stock(path)
@@ -52,10 +52,11 @@ def test_late_reader_sees_external_edit_and_different_root_can_finish(tmp_path, 
             later = pool.submit(reader.read, root)
             assert queued.wait(4)
             assert pool.submit(reader.read, other).result(timeout=4) == stock(other)
+            after = later.result(timeout=3)
+            assert not first.done()
         finally:
             release.set()
         assert first.result(timeout=4) == before
-        after = later.result(timeout=4)
         assert after == stock(root)
         assert after["SKILL.md"][-1] != before["SKILL.md"][-1]
 
@@ -65,9 +66,9 @@ def test_failed_scan_does_not_poison_waiting_or_subsequent_reads(tmp_path, monke
     entered, release, queued = Event(), Event(), Event()
     wait = skill_manifest_batch.wait
 
-    def observe_wait(futures):
+    def observe_wait(futures, **kwargs):
         queued.set()
-        return wait(futures)
+        return wait(futures, **kwargs)
 
     def scan(path):
         if not entered.is_set():
