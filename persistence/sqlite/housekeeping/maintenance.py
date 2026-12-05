@@ -23,6 +23,7 @@ from persistence.housekeeping.maintenance import (
 
 from .._backend import SQLiteStore, register_repository, translated
 from ..conversation._store.core import _delete_unreferenced_system_prompts
+from ..conversation._store.media import scan_spillover_candidates
 from ..conversation._store.retirement import retire_prunable
 from ..conversation._store.sessions import _cwd_prefix_clause, _set_lineage_column_in_transaction
 from ..conversation._store.sql_common import _non_continuation_child_sql
@@ -250,7 +251,7 @@ class SQLiteSessionMaintenance(SessionPortability):
             session_ids = {row["id"] for row in cursor.fetchall()}
             if exclude_active_write_guards:
                 session_ids -= _guarded_ids(holder, conn, session_ids)
-            session_ids = retire_prunable(conn, sorted(session_ids), media_root=media_root)
+            session_ids = retire_prunable(conn, sorted(session_ids), media_root=media_root, spillover_scan=scan)
             prune_retired_tombstones(conn)  # every prune pass also reclaims expired deletion tombstones
             if not session_ids:
                 return 0
@@ -265,6 +266,14 @@ class SQLiteSessionMaintenance(SessionPortability):
             return len(session_ids)
         with translated():
             holder = self._store.holder()
+            # The message-body scan runs before taking the writer. The candidate selection over
+            # a plain read, then the spillover scan streamed over one read snapshot. The transaction
+            # below re-derives its doomed set and checks the transcript fingerprint; an id
+            # that entered the selection mid-flight, or a broken snapshot (scan None), takes the
+            # inline scan inside the transaction, as every path did before.
+            candidates = {row["id"] for row in holder._read_all(
+                f"SELECT s.id FROM sessions s WHERE {where}", where_params)}
+            scan = scan_spillover_candidates(holder, candidates) if candidates else None
             count = holder._execute_write(_do)
         return PruneResult(count=count, deleted_ids=tuple(SessionId(sid) for sid in removed_ids))
 
