@@ -349,13 +349,10 @@ async def _create_bot_chat(authority, actor, *, displace=None):
         raise AuthorityRefusal('not_found')
     from gateway.session_local import commit_local_session, stage_local_session, staged_creation_follows
     from gateway.session_local_recovery import restore_local_session
-    from gateway.session_local_title import title_new_session
+    from gateway.session_local_title import title_new_session, titled_create_guard
     from gateway.session_runtime_workers import tracked_write
     store = authority_persistence(authority)
-    lock = getattr(authority, '_titled_create_lock', None)
-    if lock is None:
-        lock = authority._titled_create_lock = asyncio.Lock()
-    async with lock:
+    async with titled_create_guard(authority, 'Bot Chat'):
         held = store.sessions.get_by_title('Bot Chat')
         if held is not None:
             if (displace is None or held.session_id != displace

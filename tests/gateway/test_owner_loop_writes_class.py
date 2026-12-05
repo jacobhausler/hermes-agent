@@ -96,6 +96,59 @@ async def _create_titled_hidden(authority, owner, tmp_path, db):
     assert 'result' in reply, reply
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bot_delivery', [False, True])
+async def test_distinct_titled_create_progresses_while_same_title_stays_single(tmp_path, monkeypatch, bot_delivery):
+    from gateway import session_local_title
+    from gateway.session_bot import _create_bot_chat
+
+    async def handle(event):
+        return 'ok'
+
+    store, authority, owner = _owner(tmp_path, monkeypatch, handle)
+    held_title = 'Bot Chat' if bot_delivery else 'stalled'
+    stalled, release = threading.Event(), threading.Event()
+    original = session_local_title.title_new_session
+
+    def title_write(authority, ref, title):
+        if title == held_title:
+            stalled.set()
+            assert release.wait(10), 'test did not release the pending title write'
+        return original(authority, ref, title)
+
+    monkeypatch.setattr(session_local_title, 'title_new_session', title_write)
+
+    def create(request, title):
+        return asyncio.create_task(owner.dispatch({'id': request, 'method': 'session.create', 'params': {
+            'request_id': request, 'source': 'cli', 'cwd': str(tmp_path), 'model': 'frozen',
+            'toolsets': [], 'title': title}}))
+
+    first = create('first', held_title)
+    tasks = [first]
+    try:
+        assert await asyncio.to_thread(stalled.wait, 5)
+        duplicate = (asyncio.create_task(_create_bot_chat(authority, owner.actor)) if bot_delivery
+                     else create('duplicate', '  stalled  '))
+        independent = create('other', 'independent')
+        tasks.extend((duplicate, independent))
+        completed, _ = await asyncio.wait((independent, duplicate), timeout=3,
+                                          return_when=asyncio.FIRST_COMPLETED)
+        assert completed == {independent}, 'another title must not wait for the stalled title'
+        assert 'result' in independent.result(), independent.result()
+    finally:
+        release.set()
+        results = await asyncio.gather(*tasks)
+        await owner.close()
+        store.close_all_db_handles()
+
+    left, same, other = results
+    assert left['result']['session_id'] != other['result']['session_id']
+    if bot_delivery:
+        assert same is None  # Native mint found the canonical row the CLI committed first.
+    else:
+        assert same['result']['session_id'] == left['result']['session_id']
+
+
 async def _native_register(authority, owner, tmp_path, db):
     from gateway.config import Platform
     from gateway.session import SessionSource
