@@ -9,6 +9,7 @@ existing call sites and tests patching ``run_agent.<helper>`` keep working.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from typing import Any, Dict, List, Optional
@@ -31,6 +32,32 @@ def stream_diag_init() -> dict[str, Any]:
         # transport failure (False) from an error raised after completion (#102766).
         "finish_reason_seen": False,
     }
+
+
+def estimate_stream_chunk_bytes(chunk: Any) -> int:
+    """Cheap estimate of delta lengths and framing; unknown shapes keep the floor."""
+    size = 40  # SSE/JSON framing floor per chunk
+
+    def _add(obj, *attrs):
+        nonlocal size
+        for attr in attrs:
+            v = getattr(obj, attr, None)
+            if isinstance(v, str):
+                size += len(v)
+
+    with contextlib.suppress(Exception):
+        choices = getattr(chunk, "choices", None)
+        if choices:
+            delta = getattr(choices[0], "delta", None)
+            if delta is not None:
+                _add(delta, "content", "reasoning_content", "reasoning")
+                for tc in getattr(delta, "tool_calls", None) or ():
+                    fn = getattr(tc, "function", None)
+                    if fn is not None:
+                        _add(fn, "arguments", "name")
+        else:
+            _add(getattr(chunk, "delta", None), "text", "partial_json")
+    return size
 
 
 def stream_diag_capture_response(agent: Any, diag: dict[str, Any], http_response: Any) -> None:

@@ -1,4 +1,4 @@
-"""Tests for _estimate_chunk_bytes — the cheap per-chunk stream size proxy.
+"""Tests for estimate_stream_chunk_bytes — the cheap per-chunk stream size proxy.
 
 Replaced ``len(repr(chunk))`` in the streaming hot loop. Contract:
 - proportional to delta payload length (content, reasoning, tool args);
@@ -12,7 +12,7 @@ from openai.types.chat.chat_completion_chunk import (
     ChoiceDelta,
 )
 
-from agent.chat_completion_helpers import _estimate_chunk_bytes
+from agent.stream_diag import estimate_stream_chunk_bytes
 
 
 def _chunk(delta):
@@ -28,7 +28,7 @@ def _chunk(delta):
 
 
 def test_reasoning_content_counted():
-    base = _estimate_chunk_bytes(_chunk(ChoiceDelta()))
+    base = estimate_stream_chunk_bytes(_chunk(ChoiceDelta()))
 
     class Delta:
         content = None
@@ -42,7 +42,7 @@ def test_reasoning_content_counted():
     class Chunk:
         choices = [Choice0()]
 
-    assert _estimate_chunk_bytes(Chunk()) == base + len("thinking...")
+    assert estimate_stream_chunk_bytes(Chunk()) == base + len("thinking...")
 
 
 
@@ -51,9 +51,9 @@ def test_unknown_shape_returns_floor_never_raises():
     class Weird:
         pass
 
-    floor = _estimate_chunk_bytes(None)
+    floor = estimate_stream_chunk_bytes(None)
     assert floor > 0
-    assert _estimate_chunk_bytes(Weird()) == floor
-    assert _estimate_chunk_bytes(object()) == floor
+    assert estimate_stream_chunk_bytes(Weird()) == floor
+    assert estimate_stream_chunk_bytes(object()) == floor
 
 

@@ -6,6 +6,22 @@ from persistence.core.errors import AuthorityRefusal
 
 _finite_turn = ContextVar('finite_turn', default=None)
 _unattended_turn = ContextVar('unattended_turn', default=False)
+_provider_request_ceiling = ContextVar('provider_request_ceiling', default=None)
+
+
+def provider_request_ceiling_for_turn():
+    return _provider_request_ceiling.get()
+
+
+@contextmanager
+def provider_request_ceiling_scope(limit):
+    from agent.provider_request_ceiling import ProviderRequestCeiling
+    value = None if limit is None else ProviderRequestCeiling(limit)
+    token = _provider_request_ceiling.set(value)
+    try:
+        yield
+    finally:
+        _provider_request_ceiling.reset(token)
 
 
 def finite_turn_required():
@@ -49,6 +65,12 @@ def admit_finite(params, *, submitter=None):
         raise AuthorityRefusal('invalid_params')
     if params.get('unattended') and submitter is not None and not _may_run_unattended(*submitter):
         raise AuthorityRefusal('invalid_params')
+    if 'max_provider_requests' in params:
+        limit = params['max_provider_requests']
+        if type(limit) is not int or limit < 0 or params.get('finite') is not True:
+            raise AuthorityRefusal('invalid_params')
+        return {'finite': True, 'max_provider_requests': limit,
+                **({'unattended': True} if params.get('unattended') else {})}
     if 'finite' not in params:
         return {}
     if type(params['finite']) is not bool:
@@ -73,7 +95,8 @@ async def execute_finite_admission(authority, ref, row):
     from gateway.session_display import display_turn_scope, submission_turn_scope
     from gateway.session_surface import surface_turn_scope
     from gateway.session_cli_turn import cli_turn_scope
-    with finite_turn_scope(row['payload'].get('finite', False), row['payload'].get('unattended') is True), \
+    with provider_request_ceiling_scope(row['payload'].get('max_provider_requests')), \
+            finite_turn_scope(row['payload'].get('finite', False), row['payload'].get('unattended') is True), \
             surface_turn_scope(row['payload'].get('surface_v1')), \
             display_turn_scope(row['admission_id'], row['payload'].get('display_v1')), \
             submission_turn_scope(row['admission_id'], row.get('request_id')), \

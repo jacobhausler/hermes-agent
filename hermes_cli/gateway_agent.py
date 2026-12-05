@@ -17,11 +17,13 @@ import threading
 import time
 import uuid
 from contextlib import suppress
+from contextvars import ContextVar
 
 from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
 from hermes_cli.gateway_connection import DISCONNECTED, NOT_SENT, CallStopped, lost_before
 
 logger = logging.getLogger(__name__)
+_finite_provider_request_ceiling: ContextVar[int | None] = ContextVar("finite_provider_request_ceiling", default=None)
 
 # How long a turn waits for its settlement after an interrupt (main: cli_chat_turn_mixin 10 s).
 INTERRUPT_SETTLE_SECONDS = 10.0
@@ -82,6 +84,21 @@ class _Turn:
     def close_segment(self):
         self.seen |= {self.shown.strip(), self.spoken.strip()}
         self._shown, self._spoken = [], []
+
+
+def run_classic_gateway_chat(request_ceiling: int | None, kwargs: dict) -> None:
+    from cli import main as cli_main
+    from hermes_cli.observability.shared_metrics_process import begin_process
+
+    begin_process("cli")
+    if request_ceiling is None:
+        cli_main(**kwargs)
+        return
+    token = _finite_provider_request_ceiling.set(request_ceiling)
+    try:
+        cli_main(**kwargs)
+    finally:
+        _finite_provider_request_ceiling.reset(token)
 
 
 class GatewayAgent:
@@ -693,8 +710,13 @@ class GatewayAgent:
         staged = self._pending_cli_user_message
         if isinstance(staged, dict) and staged.get("display_kind"):
             params["display_kind"] = staged["display_kind"]
+        cap = _finite_provider_request_ceiling.get()
         if getattr(self, "_finite", False):
             params["finite"] = True
+            if cap is not None:
+                params["max_provider_requests"] = cap
+        elif cap is not None:
+            raise ValueError("provider request ceiling requires a finite gateway admission")
         if self.clarify_callback is not None:
             # Main's batch panel answers the clarify tool's whole question set (one ``clarify`` request).
             params["clarify_batch"] = True

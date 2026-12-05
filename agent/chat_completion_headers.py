@@ -21,6 +21,8 @@ def _chat_completion_capturing_headers(agent, client, api_kwargs: dict):
     fails the turn.
     """
     # `is True`: a Mock agent's invented attribute is not a window plan.
+    from agent.provider_request_ceiling import reserve
+    reserve(agent, "nonstream")
     state = getattr(agent, "_credits_state", None)
     if getattr(agent, "provider", "") != "nous" or getattr(state, "is_usage_window", False) is not True:
         return client.chat.completions.create(**api_kwargs)
