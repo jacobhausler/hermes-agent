@@ -509,26 +509,30 @@ def _estimate_chunk_bytes(chunk: Any) -> int:
     string lengths plus a framing floor (~3x cheaper than ``len(repr(chunk))``
     in the agent's hottest loop). Unknown shapes just keep the floor."""
     size = 40  # SSE/JSON framing floor per chunk
-
-    def _add(obj, *attrs):
-        nonlocal size
-        for attr in attrs:
-            v = getattr(obj, attr, None)
-            if isinstance(v, str):
-                size += len(v)
-
-    with contextlib.suppress(Exception):
+    try:
         choices = getattr(chunk, "choices", None)
         if choices:
             delta = getattr(choices[0], "delta", None)
             if delta is not None:
-                _add(delta, "content", "reasoning_content", "reasoning")
+                for attr in ("content", "reasoning_content", "reasoning"):
+                    v = getattr(delta, attr, None)
+                    if isinstance(v, str):
+                        size += len(v)
                 for tc in getattr(delta, "tool_calls", None) or ():
                     fn = getattr(tc, "function", None)
                     if fn is not None:
-                        _add(fn, "arguments", "name")
+                        for attr in ("arguments", "name"):
+                            v = getattr(fn, attr, None)
+                            if isinstance(v, str):
+                                size += len(v)
         else:
-            _add(getattr(chunk, "delta", None), "text", "partial_json")
+            delta = getattr(chunk, "delta", None)
+            for attr in ("text", "partial_json"):
+                v = getattr(delta, attr, None)
+                if isinstance(v, str):
+                    size += len(v)
+    except Exception:
+        pass  # unknown shapes keep the floor; diagnostics never break the loop
     return size
 
 
@@ -2774,12 +2778,14 @@ class _StreamingCall(StreamingWaitMonitor):
         """Stamp liveness for a real chunk; diagnostics are best-effort."""
         self.last_chunk_time["t"] = time.time()
         self.agent._touch_activity("receiving stream response")
-        with contextlib.suppress(Exception):
+        try:
             diag["chunks"] = int(diag.get("chunks", 0)) + 1
             if diag.get("first_chunk_at") is None:
                 diag["first_chunk_at"] = self.last_chunk_time["t"]
             # Delta-length estimate: ~3x cheaper than repr() per chunk.
             diag["bytes"] = int(diag.get("bytes", 0)) + _estimate_chunk_bytes(chunk)
+        except Exception:
+            pass  # diagnostics never break the chunk loop
 
     def _take_chunk(self, diag, chunk, llamacpp: bool) -> bool:
         """Count a real chunk; a llama-server prompt-progress chunk (True) is liveness, no first token."""
@@ -2795,13 +2801,18 @@ class _StreamingCall(StreamingWaitMonitor):
     @staticmethod
     def _chunk_identity(diag, chunk, model_name, response_id, upstream_provider) -> tuple:
         """Model, response id and serving provider, as the stream reports them."""
-        if hasattr(chunk, "model") and chunk.model:
-            model_name = chunk.model
-        if response_id is None and isinstance(getattr(chunk, "id", None), str) and chunk.id:
-            response_id = chunk.id
-        if upstream_provider is None and isinstance(getattr(chunk, "provider", None), str) and chunk.provider:
-            upstream_provider = chunk.provider  # OpenRouter stamps who served
-            diag["serving_provider"] = upstream_provider.strip()[:64]  # attribute a mid-stream drop (#90216)
+        chunk_model = getattr(chunk, "model", None)
+        if chunk_model:
+            model_name = chunk_model
+        if response_id is None:
+            chunk_id = getattr(chunk, "id", None)
+            if isinstance(chunk_id, str) and chunk_id:
+                response_id = chunk_id
+        if upstream_provider is None:
+            chunk_provider = getattr(chunk, "provider", None)
+            if isinstance(chunk_provider, str) and chunk_provider:
+                upstream_provider = chunk_provider  # OpenRouter stamps who served
+                diag["serving_provider"] = upstream_provider.strip()[:64]  # attribute a mid-stream drop (#90216)
         return model_name, response_id, upstream_provider
 
     @staticmethod
@@ -2900,7 +2911,7 @@ class _StreamingCall(StreamingWaitMonitor):
             abort(self._attempt_request_client, reason="cancelled_attempt_late_connect")
 
     def _accept_chat_chunk(self, stream_attempt_id: int, chunk: Any) -> bool:
-        with contextlib.suppress(Exception):
+        try:
             choices = getattr(chunk, "choices", None)
             choice = choices[0] if choices else None
             delta = getattr(choice, "delta", None)
@@ -2913,6 +2924,8 @@ class _StreamingCall(StreamingWaitMonitor):
             if getattr(choice, "finish_reason", None) and not any(
                 getattr(delta, attr, None) for attr in ("content", "tool_calls", "reasoning_content", "reasoning")):
                 return True
+        except Exception:
+            pass  # an unreadable chunk shape falls through to the fence checks below
         if not self._stream_attempt_is_active(stream_attempt_id):
             return False
         if not self._writer_still_current("Streaming"):
@@ -3024,18 +3037,23 @@ class _StreamingCall(StreamingWaitMonitor):
 
             choice = chunk.choices[0]
             delta = choice.delta
+            # ``model_extra`` is a stable, side-effect-free view on every chunk shape this
+            # loop sees (pydantic extras property / plain attribute on doubles): read it
+            # once per chunk instead of re-probing it at each fallback below.
+            delta_extra = getattr(delta, "model_extra", None)
             # Read finish_reason/usage BEFORE any content-shape `continue`: the SSE-echo
             # guard can swallow a merged finish chunk (vLLM standalone ':' tokens).
             finish_reason = _normalize_finish_reason(getattr(choice, "finish_reason", None)) or finish_reason
             self._mark_finish_seen(_diag, finish_reason)
-            if hasattr(chunk, "usage") and chunk.usage:
-                usage_obj = chunk.usage
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage:
+                usage_obj = chunk_usage
 
             reasoning_text = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
             # Same ``model_extra`` fallback as the non-streaming path: a reasoning-only stream
             # whose deltas carry only this field otherwise trips the empty-stream guard (#56516).
-            if reasoning_text is None and isinstance(getattr(delta, "model_extra", None), dict):
-                reasoning_text = delta.model_extra.get("reasoning_content") or delta.model_extra.get("reasoning")
+            if reasoning_text is None and isinstance(delta_extra, dict):
+                reasoning_text = delta_extra.get("reasoning_content") or delta_extra.get("reasoning")
             # A profile-declared text carrier doubles as the readable reasoning.
             reasoning_text = carriers.feed(delta, reasoning_text)
             if reasoning_text:
@@ -3048,8 +3066,8 @@ class _StreamingCall(StreamingWaitMonitor):
             # reasoning continuity on nearly every turn. Pydantic parks unknown fields
             # in ``model_extra``.
             rd_delta = getattr(delta, "reasoning_details", None)
-            if rd_delta is None and isinstance(getattr(delta, "model_extra", None), dict):
-                rd_delta = delta.model_extra.get("reasoning_details")
+            if rd_delta is None and isinstance(delta_extra, dict):
+                rd_delta = delta_extra.get("reasoning_details")
             detail_text_parts = []
             for rd in rd_delta if isinstance(rd_delta, (list, tuple)) else ():
                 detail_text_parts.append(streamed_reasoning_detail_text(rd))
@@ -3076,8 +3094,8 @@ class _StreamingCall(StreamingWaitMonitor):
             # Not routed to the live display: the transport promotes a sole-payload
             # refusal to content + ``content_filter`` and the loop surfaces it terminally.
             delta_refusal = getattr(delta, "refusal", None)
-            if delta_refusal is None and isinstance(getattr(delta, "model_extra", None), dict):
-                delta_refusal = delta.model_extra.get("refusal")
+            if delta_refusal is None and isinstance(delta_extra, dict):
+                delta_refusal = delta_extra.get("refusal")
             if isinstance(delta_refusal, str) and delta_refusal:
                 refusal_parts.append(delta_refusal)
 

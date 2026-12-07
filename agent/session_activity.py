@@ -67,6 +67,11 @@ def normalize_activity_provenance(provenance: Optional[ActivityProvenance | str]
     """Return a known provenance, or ``UNKNOWN`` when unset/unrecognized."""
     if isinstance(provenance, ActivityProvenance):
         return provenance
+    # Unset/empty provenance (the streaming hot path passes None per chunk) has no enum
+    # member: ``ActivityProvenance("")`` raises and is caught below. Answer it directly
+    # instead of building+raising+catching a ValueError on every chunk.
+    if not provenance:
+        return ActivityProvenance.UNKNOWN
     try:
         return ActivityProvenance((provenance or "").strip())
     except ValueError:

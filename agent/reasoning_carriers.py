@@ -42,9 +42,13 @@ def _message_keys() -> tuple[str, ...]:
 def field(obj: Any, name: str) -> Any:
     """``obj.<name>``, else the same key from pydantic ``model_extra`` (unknown SDK fields park there)."""
     value = getattr(obj, name, None)
-    for side in ("model_extra", "provider_data"):  # pydantic unknown fields / normalized responses
-        if value is None and isinstance(getattr(obj, side, None), dict):
-            value = getattr(obj, side).get(name)
+    if value is None:
+        for side in ("model_extra", "provider_data"):  # pydantic unknown fields / normalized responses
+            side_value = getattr(obj, side, None)
+            if isinstance(side_value, dict):
+                value = side_value.get(name)
+                if value is not None:
+                    break
     dump = getattr(value, "model_dump", None)
     return dump() if callable(dump) else value
 
