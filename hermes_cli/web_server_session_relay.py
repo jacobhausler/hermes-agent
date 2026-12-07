@@ -207,8 +207,11 @@ async def dial_gateway(home: Path, subject: str | None, *, start: bool = True):
     try:
         # Frames the client may send here (``ws_max_size``) must fit the other way too: a whole-history
         # ``session.resume`` answer can be as large as an attachment upload.
+        # No permessage-deflate on this same-host leg: the gateway would run zlib on its event loop
+        # for every streamed token frame, three GIL handoffs a frame instead of one, to save bytes
+        # that never leave the machine. The dashboard still compresses towards its own remote peer.
         gateway = await connect(url, subprotocols=protocols, open_timeout=10, proxy=None,
-                                max_size=_DESKTOP_ATTACHMENT_WS_MAX_BYTES)
+                                max_size=_DESKTOP_ATTACHMENT_WS_MAX_BYTES, compression=None)
     except (OSError, TimeoutError, ValueError) as exc:  # InvalidHandshake is neither: caught below
         raise GatewayUnavailable("dial_failed", type(exc).__name__) from exc
     except Exception as exc:  # health: allow BLE001 -- websockets handshake refusals (403, 1013) have no common base

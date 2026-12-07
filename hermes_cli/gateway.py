@@ -4522,6 +4522,8 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
 
     success = False
     try:
+        from gateway.run import use_gateway_switch_interval
+        use_gateway_switch_interval()
         success = asyncio.run(start_gateway(replace=replace, force=force, verbosity=verbosity,
                                             idle_exit=idle_exit))
         _exit_diag("asyncio.run.returned", success=success)

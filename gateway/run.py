@@ -4823,6 +4823,20 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     return await bootstrap(config, replace, verbosity, force, idle_exit)
 
 
+# The gateway's event loop releases the GIL on every socket write, SQLite step and file stat, and
+# beside agent threads running Python it waits a whole switch interval to get it back each time.
+# At CPython's default 5 ms, four busy threads hold a loop sending 200 frames/s to 35 frames/s and
+# seconds of RPC latency; at 0.1 ms it sends all 200 with a 5 ms median. The cost is under a tenth
+# of the throughput of threads that never release the GIL, which agent turns are not.
+GATEWAY_SWITCH_INTERVAL_S = 0.0001
+
+
+def use_gateway_switch_interval() -> None:
+    """Set the serving process's switch interval. Call once from a gateway process entry point,
+    before the loop starts; never from library code, since the interval is interpreter-wide."""
+    sys.setswitchinterval(GATEWAY_SWITCH_INTERVAL_S)
+
+
 def _guard_corrupt_user_config() -> None:
     """Fail closed when the active profile's config.yaml cannot be parsed: nobody can repair it on this
     surface, and defaults would let provider auto-detection adopt ``.env`` credentials the config never
@@ -4914,6 +4928,7 @@ def main():
         # planned-restart, and service-restart paths, all of which complete teardown first. Routing those
         # codes through the same os._exit backstop means EVERY exit path is wedge-proof, not just the
         # boolean-return ones.
+        use_gateway_switch_interval()
         success = asyncio.run(start_gateway(config))
         exit_code = 0 if success else 1
     except SystemExit as e:

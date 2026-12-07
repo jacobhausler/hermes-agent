@@ -153,7 +153,7 @@ async def forward_to_owner(home, *, agent, tenant, peer, context_id, input_id, t
         url, protocols = gateway_ws_target(ready.endpoint, ticket)
         # Loopback authority dial: never through HTTP(S)_PROXY (websockets>=14 honours it by default).
         async with connect(url, subprotocols=protocols, open_timeout=10, max_size=8 * 1024 * 1024,
-                           proxy=None) as ws:
+                           proxy=None, compression=None) as ws:
             if ws.subprotocol != GATEWAY_WS_PROTOCOL:
                 raise GatewayClientError('gateway_protocol_mismatch')
             async with GatewayClient(ws) as client:
