@@ -111,6 +111,19 @@ def redact_authorization_headers(text: str, mask) -> str:
 # values would otherwise leak when a curl command is echoed into tool output.
 SECRET_HEADER_NAME_LIST = ("x-api-key", "x-goog-api-key", "api-key", "apikey", "x-api-token", "x-auth-token", "x-access-token")
 _SECRET_HEADER_NAMES = rf"(?:{'|'.join(SECRET_HEADER_NAME_LIST)})"
+# Necessary-condition gate for redact_header_credentials: every pass below matches only text
+# containing one of these case-insensitive literals — each is a substring of a header name a
+# guarded pattern requires (x-api-key/x-goog-api-key/api-key/apikey → api[-_]?key,
+# x-api-token → api[-_]?token, x-auth-token → auth[-_]?token, x-access-token →
+# access[-_]?token, Cookie/Set-Cookie → cookie) — so text without them cannot match any pass
+# and is returned unchanged. Same engine and IGNORECASE flag as the guarded patterns, so
+# Unicode case folding (Kelvin sign, long s, dotted I) agrees by construction; a superset
+# match only ever runs the passes, never skips one. Evaluated on the text as the function
+# receives it, after any earlier pass has already run.
+_HEADER_NAME_GATE_RE = re.compile(
+    r"api[-_]?key|api[-_]?token|auth[-_]?token|access[-_]?token|cookie",
+    re.IGNORECASE,
+)
 _SECRET_HEADER_LINE_RE = re.compile(
     rf"(^[ \t]*(?:[<>][ \t]+)?{_SECRET_HEADER_NAMES}[ \t]*:[ \t]*)([^\r\n]+)",
     re.IGNORECASE | re.MULTILINE,
@@ -289,6 +302,12 @@ def _mask_unquoted_curl_header_value(m: re.Match) -> str:
 def redact_header_credentials(text: str) -> str:
     """Mask secret-header and cookie-header values in raw, curl and inline forms; the JSON
     forms run with the assignment passes in agent/redact.py."""
+    # Necessary-condition gate for every pass below: each requires one of the header names
+    # (case-insensitively), and every name contains one of these literals — so text without
+    # them cannot match any pass and is returned unchanged. Same engine and IGNORECASE flag
+    # as the guarded patterns, so Unicode case folding agrees by construction.
+    if not _HEADER_NAME_GATE_RE.search(text):
+        return text
     text = _SECRET_HEADER_LINE_RE.sub(
         _redact_header_line_value,
         text,

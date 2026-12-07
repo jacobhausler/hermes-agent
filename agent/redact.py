@@ -727,6 +727,21 @@ _WEBHOOK_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Necessary-condition gates for the URL passes in _redact_url_credentials, each carrying the
+# same re.IGNORECASE flag as the pattern it guards so Unicode case folding agrees by
+# construction. Every literal here is a case-insensitive substring of a literal the guarded
+# pattern requires, so a match of the pattern implies the gate matched:
+#   _DB_CONNSTR_RE / _DB_URL_QUERY_RE require a scheme — postgres|mysql|mariadb|mongodb|redis|
+#   amqp (rediss?/amqps?/mongodb(\+srv)? all contain their bare scheme as a substring).
+#   _WEBHOOK_URL_RE requires a host — hooks.slack|discord|webhook.office|outlook.office|
+#   logic.azure|powerplatform.
+# The bare-token/userinfo passes require a literal "@", gated inline with `"@" in text`.
+_DB_URL_GATE_RE = re.compile(r"postgres|mysql|mariadb|mongodb|redis|amqp", re.IGNORECASE)
+_WEBHOOK_URL_GATE_RE = re.compile(
+    r"hooks\.slack|discord|webhook\.office|outlook\.office|logic\.azure|powerplatform",
+    re.IGNORECASE,
+)
+
 
 # JWTs always start with "eyJ" (base64 "{"); 1-, 2- and 3-part forms.
 _JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_=-]{4,}){0,2}")
@@ -1436,11 +1451,21 @@ def _redact_url_credentials(text: str, code_file: bool, *, file_read: bool = Fal
                 return f"{prefix}{mask(secret)}"
         return m.group(0)
 
-    text = _DB_CONNSTR_RE.sub(_redact_db, text)
-    text = redact_db_url_query_passwords(text)
-    text = _WEBHOOK_URL_RE.sub(_redact_webhook, text)
-    text = _URL_BARE_TOKEN_RE.sub(lambda m: f"{m.group(1)}{_mask_token(m.group(2))}{m.group(3)}", text)
-    return _redact_userinfo_passwords(text)
+    # Necessary-condition gates, each evaluated on the text as its group runs: a pass whose
+    # required literal is absent from its input cannot match that input, so it is the identity
+    # on it and skipping it is byte-preserving (an earlier group's mask can destroy these
+    # literals but never create them). The gate literals are case-insensitive substrings of
+    # the literals the guarded patterns require and carry the same IGNORECASE flag, so
+    # Unicode case folding agrees by construction.
+    if _DB_URL_GATE_RE.search(text):
+        text = _DB_CONNSTR_RE.sub(_redact_db, text)
+        text = redact_db_url_query_passwords(text)
+    if _WEBHOOK_URL_GATE_RE.search(text):
+        text = _WEBHOOK_URL_RE.sub(_redact_webhook, text)
+    if "@" in text:
+        text = _URL_BARE_TOKEN_RE.sub(lambda m: f"{m.group(1)}{_mask_token(m.group(2))}{m.group(3)}", text)
+        text = _redact_userinfo_passwords(text)
+    return text
 
 
 def _mask_network_path_userinfo(m) -> str:

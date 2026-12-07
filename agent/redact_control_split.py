@@ -12,16 +12,19 @@ from bisect import bisect_left
 # ``ghp_abc\n123``) and escape the contiguous prefix regexes.
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202f\u2060\ufeff]")
 
-# A complete escape sequence, in the utils/text.py shapes: 7-/8-bit CSI, nF (``ESC ( B`` from
-# ``tput sgr0``), SS2/SS3 + one char (``ESC O A``), and the cursor escapes ``ESC 7/8/=/>/M``.
-# Deleting only the ESC byte leaves ``[32m`` / ``(B`` glued to the token head and its last letter
-# defeats the prefix lookbehind, so the whole sequence must go (#81012). Matched only AT an
-# introducer: a search from an orphan ESC would jump to a later sequence and treat the live text
-# between as noise. Terminated strings (OSC/DCS) are not matched: an unterminated one would make
-# every ESC scan to the end of the text.
-_CSI_SEQ_RE = re.compile(
+# One noise unit, scanned in a single C-level pass by _strip_shadow: a complete escape sequence
+# (7-/8-bit CSI, nF (``ESC ( B`` from ``tput sgr0``), SS2/SS3 + one char (``ESC O A``), and the
+# cursor escapes ``ESC 7/8/=/>/M``) — matched only AT an introducer: a search from an orphan ESC
+# would jump to a later sequence and treat the live text between as noise. Terminated strings
+# (OSC/DCS) are not matched: an unterminated one would make every ESC scan to the end of the
+# text (#81012) — or a lone control char. The alternation order reproduces the old per-character
+# loop's priority exactly: an introducer (\x1b/\x9b) tries the CSI shapes first, then falls back
+# to the single-char control class (\x1b is in both); a \x9b that starts no CSI sequence matches
+# no alternative and stays in the shadow, because \x9b is not in the control class.
+_NOISE_UNIT_RE = re.compile(
     r"(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]"
     r"|\x1b(?:[\x20-\x2f]+[\x30-\x7e]|[NO][^\x00-\x1f\x7f]|[78=>M])"
+    r"|[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202f\u2060\ufeff]"
 )
 
 # Union of every _PREFIX_PATTERNS body class (incl. the ``/`` of Google's ``1//0``): a shadow match
@@ -34,20 +37,20 @@ def _strip_shadow(text: str) -> tuple:
     """``(shadow, noise, orig_idx)``: ``text`` minus complete CSI sequences and lone control chars;
     ``noise[i]`` is truthy for each stripped byte of ``text``; ``orig_idx`` maps shadow -> text."""
     shadow, noise, orig_idx = [], bytearray(len(text)), []
-    i = 0
-    while i < len(text):
-        c = text[i]
-        csi = _CSI_SEQ_RE.match(text, i) if c in "\x1b\x9b" else None
-        if csi:
-            noise[i:csi.end()] = b"\x01" * (csi.end() - i)
-            i = csi.end()
-            continue
-        if _CONTROL_CHARS_RE.match(c):
-            noise[i] = 1
+    pos = 0
+    for m in _NOISE_UNIT_RE.finditer(text):
+        s, e = m.span()
+        if s > pos:
+            shadow.append(text[pos:s])
+            orig_idx.extend(range(pos, s))
+        if e - s == 1:
+            noise[s] = 1
         else:
-            shadow.append(c)
-            orig_idx.append(i)
-        i += 1
+            noise[s:e] = b"\x01" * (e - s)
+        pos = e
+    if pos < len(text):
+        shadow.append(text[pos:])
+        orig_idx.extend(range(pos, len(text)))
     return "".join(shadow), noise, orig_idx
 
 
