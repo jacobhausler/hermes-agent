@@ -75,6 +75,24 @@ async def test_created_session_snapshot_carries_inventory_for_frozen_toolsets(tm
     narrowed = await call('session.create', request_id='narrow', source='cli', cwd=str(repo), toolsets=['terminal'])
     assert set(narrowed['info']['tools']) - {'other'} == {'terminal'}, narrowed['info']['tools']
 
+    desktop = AuthorityConnection(authority, SimpleNamespace(client_identity={'name': 'hermes-desktop', 'kind': 'desktop'}),
+                                  {'user_id': 'human'})
+    async def desktop_call(method, **params):
+        reply = await desktop.dispatch({'id': 1, 'method': method, 'params': params})
+        assert 'result' in reply, reply
+        return reply['result']
+
+    from gateway import session_local_inventory
+    def no_banner(*args):
+        raise AssertionError('Desktop attach should not wait for CLI inventory')
+    monkeypatch.setattr(session_local_inventory, 'session_inventory', no_banner)
+    resumed = await desktop_call('session.resume', session_id=sid, omit_messages=True)
+    assert resumed['stored_session_id'] == sid and resumed['messages_omitted']
+    assert resumed['info']['provider'] == 'custom' and resumed['info']['cwd'] == str(repo)
+    assert 'skills' not in resumed['info']
+    created = await desktop_call('session.create', request_id='desktop-inv', source='gui', cwd=str(repo))
+    assert created['info']['provider'] == 'custom' and 'skills' not in created['info']
+
 
 @pytest.mark.asyncio
 async def test_cli_surface_snapshot_carries_main_cli_toolsets_and_startup_warnings(tmp_path, monkeypatch, repo):

@@ -189,17 +189,18 @@ def session_inventory(authority, policy, agent, cwd):
     return info
 
 
-async def snapshot_info(authority, ref):
-    """``local_session_info`` plus main's inventory, the builders run off the owner loop."""
+async def snapshot_info(authority, ref, *, banner=True):
+    """Session metadata and usage, plus startup inventory for clients that render a banner."""
     from gateway.session_local import local_session_info
     from gateway.session_policy import policy_for_source
     info = local_session_info(authority, ref)
     policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
     agent = authority.agent(ref)
-    inventory = await asyncio.to_thread(session_inventory, authority, policy, agent, info.get("cwd"))
-    if info.get('tool_count') is None:
-        # A lazy session: the tools its first turn loads (the banner's own count).
-        info['tool_count'] = sum(len(names) for names in (inventory.get('tools') or {}).values())
+    inventory = {}
+    if banner:
+        inventory = await asyncio.to_thread(session_inventory, authority, policy, agent, info.get("cwd"))
+        if info.get('tool_count') is None:
+            info['tool_count'] = sum(len(names) for names in (inventory.get('tools') or {}).values())
     from gateway.session_usage import snapshot_usage
     if (usage := await asyncio.to_thread(snapshot_usage, authority, ref, agent)) is not None:
         info['usage'] = usage

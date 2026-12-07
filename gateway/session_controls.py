@@ -771,7 +771,10 @@ class AuthorityConnection:
                 await asyncio.to_thread(refresh_profile_hooks, policy)
                 if opening is not None:
                     opening.fire(policy, live.route)
-                info = await snapshot_info(self.authority, snapshot.handle.ref)
+                client = self.client or {}
+                banner = not (client.get('kind') in {'desktop', 'webapp'} or params.get('source') == 'desktop'
+                              or (policy is not None and policy.source == 'gui' and not client))
+                info = await snapshot_info(self.authority, snapshot.handle.ref, banner=banner)
         finally:
             if opening is not None:  # not fired (a refusal, a messaging lane, a history mount): nothing waits
                 opening.release()
