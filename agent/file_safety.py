@@ -265,15 +265,49 @@ def get_nt_namespace_error(path: str, *, verb: str = "Access") -> Optional[str]:
     )
 
 
+def _home_credential_file_parts() -> tuple[tuple[str, ...], ...]:
+    """Credential file paths under one home that are hard-denied for writes. Built per call:
+    ``HOME_CREDENTIAL_FILES`` is defined below the first writer of this tuple."""
+    return (
+        (".ssh", "authorized_keys"), (".ssh", "id_rsa"), (".ssh", "id_ed25519"),
+        *((name,) for name in HOME_CREDENTIAL_FILES),
+    )
+
+
+def _hermes_credential_file_parts() -> tuple[str, ...]:
+    """Credential paths under every Hermes store directory. Home-independent: one write check
+    resolves them once and shares them across the homes it checks."""
+    return (
+        *HOME_ENV_FILES, ".anthropic_oauth.json",
+        os.path.join("auth", "google_oauth.json"), *GOOGLE_WORKSPACE_CREDENTIAL_FILES,
+        *SECRET_CACHE_STORES,
+    )
+
+
+def _home_write_denied_paths(home: str) -> set[str]:
+    """The per-home part of :func:`build_write_denied_paths`: the home's own credential files,
+    resolved. Kept beside :func:`_shared_write_denied_paths` so a write check can resolve the
+    home-independent half once and still test every home's own files."""
+    return {os.path.realpath(os.path.join(home, *f)) for f in _home_credential_file_parts()}
+
+
+def _shared_write_denied_paths(stores: Optional[list[Path]] = None) -> set[str]:
+    """The home-independent part of :func:`build_write_denied_paths`: the credential stores of
+    every guard home plus the fixed system files, resolved. *stores* defaults to
+    :func:`_credential_store_dirs`; a write check passes the listing it already resolved."""
+    hermes_files = _hermes_credential_file_parts()
+    paths = [*(str(base / f) for base in (_credential_store_dirs() if stores is None else stores)
+              for f in hermes_files),
+             "/etc/sudoers", "/etc/passwd", "/etc/shadow"]
+    return {os.path.realpath(p) for p in paths}
+
+
 def build_write_denied_paths(home: str) -> set[str]:
     """Return exact sensitive paths that must never be written."""
     # ``~/.ssh/config`` is deliberately NOT hard-denied: no key bytes, and editing
     # it is routine. It can carry ProxyCommand / Match exec, so it goes through the
     # approval gate instead (_approval_paths_by_key).
-    home_files = (
-        (".ssh", "authorized_keys"), (".ssh", "id_rsa"), (".ssh", "id_ed25519"),
-        *((name,) for name in HOME_CREDENTIAL_FILES),
-    )
+    #
     # Secret material under HERMES_HOME, on the active profile, every sibling profile
     # and the global root: overwriting the root .env leaks credentials across every profile that
     # inherits it, and the root Anthropic PKCE store is still read by default /
@@ -284,17 +318,12 @@ def build_write_denied_paths(home: str) -> set[str]:
     # deliberately NOT here: #45947 freed those control files on purpose
     # ("true containment belongs in Docker/remote backends and OS permissions,
     # not an expanding hardcoded denylist"). They stay read-denied, not write-denied.
-    hermes_files = (
-        *HOME_ENV_FILES, ".anthropic_oauth.json",
-        os.path.join("auth", "google_oauth.json"), *GOOGLE_WORKSPACE_CREDENTIAL_FILES,
-        *SECRET_CACHE_STORES,
-    )
-    paths = [
-        *(os.path.join(home, *f) for f in home_files),
-        *(str(base / f) for base in _credential_store_dirs() for f in hermes_files),
-        "/etc/sudoers", "/etc/passwd", "/etc/shadow",
-    ]
-    return {os.path.realpath(p) for p in paths}
+    #
+    # The home's own files and the store-based ones are resolved as two sets and unioned:
+    # the membership is exactly the one-set answer, and a write check resolving the
+    # home-independent half once (:func:`_shared_write_denied_paths`) sees the same set.
+    paths = [*(os.path.join(home, *f) for f in _home_credential_file_parts())]
+    return {os.path.realpath(p) for p in paths} | _shared_write_denied_paths()
 
 
 # Home-root single-file credential stores. Also hidden by the dashboard Files API (hermes_cli.web_routers.files);
@@ -399,14 +428,25 @@ def _classify_resolved_write_denial(homes: set[str], resolved: str) -> Optional[
     # prompt. The protected-subpath and HERMES_WRITE_SAFE_ROOT checks below still apply.
     key = deny_key(resolved)
     ssh_configs = {deny_key(os.path.realpath(os.path.join(home, ".ssh", "config"))) for home in homes}
-    if key not in ssh_configs and any(
-        key in map(deny_key, build_write_denied_paths(home))
-        or any(key.startswith(deny_key(prefix)) for prefix in build_write_denied_prefixes(home))
-        for home in homes
-    ):
-        return "credential"
+    # One store listing per write check: the store-based and system denied paths do not depend
+    # on which home is checked, so they are resolved once for every home instead of once per
+    # home. The verdict is the same membership test as checking build_write_denied_paths(home)
+    # per home: key in deny(A(home) | B | C) for some home  <=>  some home has key in
+    # deny(A(home)) or key in deny(B | C) or a prefix hit. ``homes and`` keeps the old truth
+    # table for an empty homes set (no home, no credential deny from this branch);
+    # _guard_homes never returns one today, the guard is the contract.
+    stores = _credential_store_dirs()
+    if key not in ssh_configs and homes:
+        shared_denied = {deny_key(p) for p in _shared_write_denied_paths(stores)}
+        if any(
+            key in map(deny_key, _home_write_denied_paths(home))
+            or key in shared_denied
+            or any(key.startswith(deny_key(prefix)) for prefix in build_write_denied_prefixes(home))
+            for home in homes
+        ):
+            return "credential"
 
-    for base in _credential_store_dirs():
+    for base in stores:
         for sub in HERMES_PROTECTED_SUBPATHS:
             with suppress(Exception):
                 if deny_path_under(resolved, os.path.realpath(os.path.join(str(base), *sub.split("/")))):
