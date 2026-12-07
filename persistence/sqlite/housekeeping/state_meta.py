@@ -24,6 +24,18 @@ class SQLiteStateMetaRepository:
         with translated():
             return self._store.holder().get_meta(key)
 
+    def get_committed(self, keys: tuple[str, ...]) -> dict[str, str]:
+        if not all(keys):
+            raise ValueError("state_meta key must be non-empty")
+        if not keys:
+            return {}
+        # A pooled reader, not ``get_meta``: that one reads on the holder's writer lock and waits out
+        # every write in flight (a transcript rewrite held a session.control.read for its whole transaction).
+        with translated():
+            rows = self._store.holder()._read_all(
+                f"SELECT key, value FROM state_meta WHERE key IN ({', '.join('?' * len(keys))})", tuple(keys))
+        return {row[0]: row[1] for row in rows}
+
     def set(self, key: str, value: str) -> None:
         if not key:
             raise ValueError("state_meta key must be non-empty")

@@ -454,3 +454,46 @@ def test_read_session_fingerprints_percent_encodes_hash_in_db_path(tmp_path):
     assert fingerprints is not None
     assert list(fingerprints.keys()) == ["s1"]
 
+
+def test_session_fingerprints_see_a_value_move_between_columns_and_empty_become_null(tmp_path):
+    """The table is read in one statement that joins each row's columns into one text: a value that
+    slid into the next column, and an empty text that became NULL, are still changes to that row only."""
+    from tui_gateway import change_notice_log
+
+    db = tmp_path / "state.db"
+    _init_minimal_sessions_db(db, [
+        ("slides", "it's, a 'title'", 1, "/repo", None),
+        ("empties", "", 1, "/repo", None),
+        ("renamed", "before", 1, "/repo", None),
+        ("moved", "kept", 1, "/repo", None),
+        ("untouched", "it's, a 'title'", 1, "/repo", None),
+    ])
+    before = change_notice_log.read_session_fingerprints(db)
+    assert before is not None and set(before) == {"slides", "empties", "renamed", "moved", "untouched"}
+
+    _exec_sql(db, "UPDATE sessions SET title = ?, git_branch = ? WHERE id = ?", ("it's", ", a 'title'", "slides"))
+    _exec_sql(db, "UPDATE sessions SET title = NULL WHERE id = ?", ("empties",))
+    _exec_sql(db, "UPDATE sessions SET title = ? WHERE id = ?", ("after", "renamed"))
+    _exec_sql(db, "UPDATE sessions SET cwd = ? WHERE id = ?", ("/elsewhere", "moved"))
+    after = change_notice_log.read_session_fingerprints(db)
+    assert {sid for sid in after if after[sid] != before[sid]} == {"slides", "empties", "renamed", "moved"}
+    # Only a placement column moves a row in the tree: git_branch and cwd are, a title is not.
+    assert {sid for sid in after if after[sid].placement != before[sid].placement} == {"slides", "moved"}
+
+
+def test_session_fingerprints_serve_a_store_whose_id_is_not_text(tmp_path):
+    from tui_gateway import change_notice_log
+
+    db = tmp_path / "state.db"
+    _init_minimal_sessions_db(db, [("s1", "Initial", 1, "/repo", None), (b"\x00raw", "Blob id", 1, "/repo", None)])
+    fingerprints = change_notice_log.read_session_fingerprints(db)
+    assert fingerprints is not None and len(fingerprints) == 2 and "s1" in fingerprints
+
+
+def test_session_fingerprints_refuse_a_store_past_the_tracked_row_limit(tmp_path):
+    from tui_gateway import change_notice_log
+
+    db = tmp_path / "state.db"
+    _init_minimal_sessions_db(db, [(f"s{n}", "t", 1, "/repo", None) for n in range(4)])
+    assert change_notice_log.read_session_fingerprints(db, max_rows=3) is None
+    assert len(change_notice_log.read_session_fingerprints(db, max_rows=4)) == 4

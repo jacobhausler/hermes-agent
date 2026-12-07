@@ -15,6 +15,7 @@ profile- and chat-scoped without adding DB writes or schema migrations:
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import threading
 from contextlib import closing
@@ -94,7 +95,56 @@ def read_session_fingerprints(
         return None
 
 
+def _digest_text(text: str) -> bytes:
+    h = hashlib.blake2b(digest_size=12)
+    h.update(text.encode("utf-8", "backslashreplace"))
+    return h.digest()
+
+
+def _quoted(columns: tuple[str, ...]) -> str:
+    """SQL for one text that differs whenever any of *columns* differs: ``quote()`` keeps NULL, INTEGER,
+    REAL, TEXT and BLOB apart and frames every text, so the joined form is unambiguous."""
+    return " || ',' || ".join(f"quote({col})" for col in columns) or "''"
+
+
 def _scan_fingerprints(
+    conn: sqlite3.Connection, fields: tuple[str, ...], max_rows: int,
+) -> dict[str, RowFingerprint] | None:
+    """One SQLite step for the whole table. The row loop below handed the GIL back once per session
+    row; beside streaming turns each handoff waits its turn, so a few thousand rows held this scan (and
+    whatever queued behind the GIL, the event loop included) for seconds on every sessions change."""
+    has = set(fields)
+    placement = tuple(col for col in fields if col in _PLACEMENT_FIELDS)
+    has_messages = "(coalesce(message_count, 0) > 0)" if "message_count" in has else "NULL"
+    sql = (
+        "SELECT count(*), json_group_array(json_array(id, "
+        f"{'end_reason' if 'end_reason' in has else 'NULL'}, "
+        f"{'parent_session_id' if 'parent_session_id' in has else 'NULL'}, "
+        f"{_quoted(fields)}, {_quoted(placement)} || ',' || quote({has_messages}))) "
+        f"FROM (SELECT {', '.join(fields)} FROM sessions LIMIT ?)"
+    )
+    try:
+        count, packed = conn.execute(sql, (max_rows + 1,)).fetchone()
+        rows = json.loads(packed)
+    except (sqlite3.Error, TypeError, ValueError):
+        # A BLOB id, a result past SQLite's length limit, a build without the JSON functions.
+        return _scan_fingerprints_by_row(conn, fields, max_rows)
+    if count > max_rows:
+        return None
+    result: dict[str, RowFingerprint] = {}
+    for sid, end_reason, parent, content, placed in rows:
+        if not sid:
+            continue
+        result[str(sid)] = RowFingerprint(
+            content=_digest_text(content),
+            placement=_digest_text(placed),
+            end_reason=str(end_reason or ""),
+            parent_session_id=str(parent or ""),
+        )
+    return result
+
+
+def _scan_fingerprints_by_row(
     conn: sqlite3.Connection, fields: tuple[str, ...], max_rows: int,
 ) -> dict[str, RowFingerprint] | None:
     id_idx = fields.index("id")

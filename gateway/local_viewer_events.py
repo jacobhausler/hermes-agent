@@ -70,7 +70,14 @@ def show_reasoning(turn) -> bool:
     if flag is not None or live is None or owner is None:
         return flag is True
     from gateway.session_policy import active_policy
-    return launch_shows_reasoning(active_policy(), owner[0])
+    # Asked once per reasoning delta. The launch default comes from the turn's policy, whose profile
+    # read is held for the whole turn, and resolving it parses the session's whole frozen config: keep
+    # the answer for this turn's policy. /reasoning show|hide sets the session flag read above.
+    policy = active_policy()
+    held = getattr(turn, "_launch_reasoning", None)
+    if held is None or held[0] is not policy:
+        held = turn._launch_reasoning = (policy, launch_shows_reasoning(policy, owner[0]))
+    return held[1]
 
 
 def _config_default_launch() -> bool:

@@ -522,9 +522,13 @@ def control_snapshot(authority, ref):
     store = authority_persistence(authority)
     # Compression carries goal/loop/heartbeat to the continuation: read the current segment.
     target = store.lineage.tip(physical_target(authority, ref))
+    # One committed read for the three rows: polled every few seconds per open session, and ``get``
+    # reads on the store's writer lock, so each poll waited out whatever write was in flight.
+    kinds = [('goal', GoalState), ('loop', LoopState), ('heartbeat', HeartbeatState)]
+    stored = store.state_meta.get_committed(tuple(kind + ':' + target for kind, _ in kinds))
     states = []
-    for kind, cls in [('goal', GoalState), ('loop', LoopState), ('heartbeat', HeartbeatState)]:
-        raw = store.state_meta.get(kind + ':' + target)
+    for kind, cls in kinds:
+        raw = stored.get(kind + ':' + target)
         try:
             states.append(cls.from_json(raw) if raw else None)
         except (ValueError, TypeError, AttributeError) as exc:

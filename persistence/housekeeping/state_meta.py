@@ -37,6 +37,10 @@ class StateMetaRepository(Protocol):
         """The stored value for ``key`` in this scope, or ``None`` when the key was never set. Empty ``key`` raises ``ValueError`` before any store access."""
         ...
 
+    def get_committed(self, keys: tuple[str, ...]) -> dict[str, str]:
+        """The committed values of ``keys`` in this scope, read together; a key never set is left out. Unlike ``get`` it never waits for a write in flight, so it is the read for a poll that only displays state; a caller that will write back what it read uses ``get``. An empty key raises ``ValueError`` before any store access. Read-only assemblies serve this read."""
+        ...
+
     def set(self, key: str, value: str) -> None:
         """Upsert ``key`` to ``value`` in this scope: a first write creates, a later write overwrites, and a following ``get`` reads the latest value. Empty ``key`` raises ``ValueError`` before any store access; a read-only assembly refuses with a typed store error and writes nothing."""
         ...

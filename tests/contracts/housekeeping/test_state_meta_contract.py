@@ -44,6 +44,26 @@ def test_values_are_opaque_strings(backend, scope_a):
     assert store_a.state_meta.get("empty") == ""
 
 
+def test_get_committed_reads_the_named_keys_together(backend, scope_a, scope_b):
+    store_a = backend.open(scope_a)
+    store_a.state_meta.set("goal:s1", "g")
+    store_a.state_meta.set("loop:s1", "")
+    store_a.state_meta.set("goal:s1x", "other session")
+    # CONTRACT: stored keys come back with their latest values (the empty string included); a key never set is left out.
+    assert store_a.state_meta.get_committed(("goal:s1", "loop:s1", "heartbeat:s1")) == {"goal:s1": "g", "loop:s1": ""}
+    store_a.state_meta.set("goal:s1", "g2")
+    assert store_a.state_meta.get_committed(("goal:s1",)) == {"goal:s1": "g2"}
+    # CONTRACT: keys match literally and exactly, and no keys reads nothing.
+    assert store_a.state_meta.get_committed(("goal:s", "GOAL:s1", "goal:s_")) == {}
+    assert store_a.state_meta.get_committed(()) == {}
+    # CONTRACT: another scope's keys are not visible.
+    assert backend.open(scope_b).state_meta.get_committed(("goal:s1",)) == {}
+    # CONTRACT: an empty key is an input-shape violation (ValueError) before any store access.
+    with pytest.raises(ValueError) as exc:
+        store_a.state_meta.get_committed(("goal:s1", ""))
+    assert not isinstance(exc.value, PersistenceError)
+
+
 def test_keys_are_literal_not_patterns(backend, scope_a):
     store_a = backend.open(scope_a)
     store_a.state_meta.set("k_1", "underscore")

@@ -46,6 +46,13 @@ class InMemoryStateMetaRepository:
         require_key(key)
         return state_meta_table(self._backend, scope).get(key)
 
+    def get_committed(self, keys: tuple[str, ...]) -> dict[str, str]:
+        scope = self._backend.scope
+        for key in keys:
+            require_key(key)
+        table = state_meta_table(self._backend, scope)
+        return {key: table[key] for key in keys if key in table}
+
     def set(self, key: str, value: str) -> None:
         scope = self._backend.scope
         require_key(key)

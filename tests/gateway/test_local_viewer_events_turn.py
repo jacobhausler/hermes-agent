@@ -128,6 +128,41 @@ def test_thinking_and_reaction_publish_and_reasoning_waits_for_the_session_flag(
                          ('reaction', {'kind': 'vibe'}), ('reasoning.delta', {'text': 'step 1'})]
 
 
+def test_a_launch_default_turn_resolves_its_reasoning_display_once_not_per_delta():
+    """A Desktop launch leaves the session flag unset, so the display comes from the turn's policy.
+    Resolving it parses the session's whole frozen config; per reasoning delta that was a sixth of the
+    gateway's interpreter time with a few turns streaming."""
+    from gateway import local_viewer_events, session_policy
+    published, resolved = [], []
+
+    def policy(shown):
+        return SimpleNamespace(source='gui', config=lambda authority, secrets: (
+            resolved.append(shown) or {'display': {'show_reasoning': shown}}))
+
+    live = SimpleNamespace(tool_progress_mode=None)
+    turn = _turn(Platform.LOCAL, published, live=live)
+    agent = SimpleNamespace(tool_gen_callback=None, _print_fn=None, thinking_callback=None,
+                            reaction_callback=None, reasoning_callback=None)
+    token = session_policy._ACTIVE_POLICY.set(policy(True))
+    try:
+        local_viewer_events.wire(turn, agent)
+        for step in ('a', 'b', 'c'):
+            agent.reasoning_callback(step)
+        assert [payload['text'] for kind, payload in published if kind == 'reasoning.delta'] == ['a', 'b', 'c']
+        assert resolved == [True]
+        # /reasoning hide mid-turn sets the session flag: the very next delta obeys it.
+        live.show_reasoning = False
+        agent.reasoning_callback('hidden')
+        live.show_reasoning = None
+        # Another policy (the next turn's scope) is resolved again, never answered from the last one.
+        session_policy._ACTIVE_POLICY.set(policy(False))
+        agent.reasoning_callback('off by the new default')
+        assert [payload['text'] for kind, payload in published if kind == 'reasoning.delta'] == ['a', 'b', 'c']
+        assert resolved == [True, False]
+    finally:
+        session_policy._ACTIVE_POLICY.reset(token)
+
+
 @pytest.mark.parametrize('classic', [True, False])
 def test_progress_projects_reasoning_available_and_moa(monkeypatch, classic):
     from gateway import session_cli_turn
