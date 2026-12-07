@@ -18,7 +18,9 @@ from persistence.sqlite._holder import ReadHolder, StoreHolder
 from persistence.sqlite._schema_ddl import (
     _MERGE_DISPLAY_META, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _legacy_reset_child_sql, _sql_json_extract,
 )
-from persistence.sqlite.conversation._store.sql_common import _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _in_one_read, _placeholders
+from persistence.sqlite.conversation._store.sql_common import (
+    _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _in_one_read, _placeholders, rows_in_one_step,
+)
 from functools import partial
 from persistence.sqlite.conversation._store.compaction_display import (
     display_copy_order_sql, later_tool_copy_ids, not_a_later_tool_copy_sql,
@@ -1475,7 +1477,9 @@ def _fetch_conversation_rows(holder: StoreHolder, session_ids: list[str], active
     columns = (f"{'session_id, ' if with_session_id or with_compacted else ''}{'compacted, display_order, ' if with_compacted else ''}"
                f"{_CONVERSATION_ROW_COLUMNS}")
     sql = _lineage_rows_sql(columns, session_ids, _DISPLAY_ACTIVE_CLAUSE if with_compacted else active_clause)
-    return _display_set(holder, sql, session_ids) if with_compacted else holder._read_all(sql, tuple(session_ids))
+    if with_compacted:
+        return _display_set(holder, sql, session_ids)
+    return holder._read_retrying_ioerr(lambda conn: rows_in_one_step(conn, sql, tuple(session_ids)))
 
 
 _REMOVED_IDENTITY_COLUMNS = (
@@ -1493,7 +1497,8 @@ def _with_removed_identities(holder: ReadHolder, rows, session_ids: list[str], c
     *conn*: read on the caller's transaction, else on a read of its own (*holder* is a store holder or a
     worker's compression view)."""
     sql = _lineage_rows_sql(_REMOVED_IDENTITY_COLUMNS, session_ids, " AND active = 0 AND compacted = 0")
-    removed = conn.execute(sql, tuple(session_ids)).fetchall() if conn is not None else holder._read_all(sql, tuple(session_ids))
+    removed = (rows_in_one_step(conn, sql, tuple(session_ids)) if conn is not None
+               else holder._read_all(sql, tuple(session_ids)))
     return sorted([*rows, *removed], key=lambda row: row["id"]) if removed else list(rows)
 
 
@@ -1502,7 +1507,7 @@ def _display_set(holder: StoreHolder, sql: str, session_ids: list[str]) -> list[
     a compaction committing between the two reads marks a row removed after it was read live, so the
     removed read would hide the message while the live read never saw its new copy."""
     def read(conn):
-        return _with_removed_identities(holder, conn.execute(sql, tuple(session_ids)).fetchall(), session_ids, conn)
+        return _with_removed_identities(holder, rows_in_one_step(conn, sql, tuple(session_ids)), session_ids, conn)
     return _in_one_read(holder, read)
 
 

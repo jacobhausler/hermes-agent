@@ -250,6 +250,33 @@ def _id_chunks(ids, size: int = _SQL_IN_CHUNK):
         yield ids[start:start + size]
 
 
+def rows_in_one_step(conn, sql: str, params=()) -> list:
+    """*sql*'s rows, in order, as the ``sqlite3.Row`` objects ``fetchall()`` returns, read in ONE step.
+
+    ``fetchall()`` releases the GIL for every row's ``sqlite3_step`` and takes it back to build the row. In
+    a process whose other threads keep the GIL busy (a gateway streaming model replies), each take-back waits
+    a switch interval: a 2,873-row transcript read that costs 0.04s alone took 61s beside one busy thread.
+    Aggregating in SQLite hands the whole result over in one step. A value JSON cannot carry exactly travels
+    as text beside its storage class: a BLOB as hex, a REAL at 17 significant digits.
+    A result over SQLite's string limit falls back to ``fetchall()``."""
+    import json
+    import sqlite3
+    shape = conn.execute(f"SELECT * FROM ({sql}) LIMIT 0", params)
+    names = ['"' + column[0].replace('"', '""') + '"' for column in shape.description]
+    values = ", ".join(f"CASE typeof({name}) WHEN 'blob' THEN hex({name}) "
+                       f"WHEN 'real' THEN printf('%!.17g', {name}) ELSE {name} END" for name in names)
+    kinds = " || ".join(f"substr(typeof({name}), 1, 1)" for name in names)
+    try:
+        packed, row_kinds = conn.execute(
+            f"SELECT json_group_array(json_array({values})), group_concat({kinds}, '') FROM ({sql})", params).fetchone()
+    except sqlite3.DataError:
+        return conn.execute(sql, params).fetchall()
+    width, decode = len(names), {"b": bytes.fromhex, "r": float}
+    return [sqlite3.Row(shape, tuple(decode[kind](value) if kind in decode else value
+                                     for kind, value in zip(row_kinds[at * width:(at + 1) * width], row)))
+            for at, row in enumerate(json.loads(packed))]
+
+
 def _in_one_read(holder, read):
     """``read(conn)`` in one read transaction (inside a ``transcript_read_snapshot``: its transaction)."""
     def run(conn):
