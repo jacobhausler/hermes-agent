@@ -1,9 +1,11 @@
 """Shared YAML 1.1 policy for config, manifests, and frontmatter.
 
 Ruamel's native schema includes bare y/n booleans and rejects duplicate keys.
-Every operation owns its parser/emitter; instances must not be shared by threads.
+Loaders are never shared across threads; each thread reuses its own configured
+instance (rebuilding one costs a plug-in glob per parse).
 """
 
+import threading
 from contextlib import suppress
 from io import StringIO
 from typing import Any, IO, overload
@@ -58,9 +60,34 @@ def _release_loader(yaml: YAML) -> None:
             delattr(yaml, attr)
 
 
-def _load(document: str | bytes, *, pure: bool) -> Any:
-    yaml = YAML(typ="safe", pure=pure)
+# One configured safe loader per thread (a C-parser and a pure-parser instance).
+# ``YAML.__init__`` globs the package directory for plug-ins, so rebuilding one per parse put a
+# filesystem walk on every frontmatter/config read; ruamel instances are not thread-safe, so
+# each thread keeps its own pair instead. The loader graph is released after every load (see
+# ``_release_loader``), so a reused instance holds no parsed-document state between calls.
+_THREAD_LOCAL = threading.local()
+
+
+def _thread_yaml(pure: bool) -> YAML:
+    instances = getattr(_THREAD_LOCAL, "safe_instances", None)
+    if instances is None:
+        instances = {}
+        _THREAD_LOCAL.safe_instances = instances
+    # Keyed by the class object: a test that swaps ``hermes_yaml.YAML`` must get instances of
+    # its own class, not one built before the swap.
+    key = (pure, YAML)
+    yaml = instances.get(key)
+    if yaml is None:
+        yaml = instances[key] = YAML(typ="safe", pure=pure)
     yaml.version = (1, 1)
+    return yaml
+
+
+def _load(document: str | bytes, *, pure: bool) -> Any:
+    yaml = _thread_yaml(pure)
+    # ``load`` appends one DocInfo per call; reuse must not accumulate them (and the parse reads
+    # ``doc_infos[-1]``, so clearing here reproduces a fresh instance exactly).
+    yaml.doc_infos.clear()
     try:
         return yaml.load(document)
     finally:
