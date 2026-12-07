@@ -20,6 +20,7 @@ from persistence.sqlite.conversation._store.sql_common import (
     _sql_preview_raw, QUEUED_PROMPT_METADATA_KEY, _sql_in_window, _sql_session_last_active,
     _sql_session_last_active_by_id, escape_like as _escape_like, _SQL_IN_CHUNK, _id_chunks,
     _placeholders as _session_ids_placeholders, _source_match_clause, launch_stub_filter_sql,
+    rows_in_one_step,
 )
 from persistence.sqlite.conversation._store.compression import (
     _CHAIN_CAP, _UNSET_CREATED_SQL, get_compression_chain, get_compression_tip,
@@ -1428,7 +1429,10 @@ def list_sessions_rich(
                 LIMIT ? OFFSET ?
             """
         params.extend([limit, offset])
-    sessions = [_list_row(row) for row in holder._read_all(query, params)]
+    # One SQLite step for the whole page: fetchall() releases the GIL per row and takes it back
+    # to build each sqlite3.Row, so beside busy gateway threads a thousands-row listing waits a
+    # switch interval per row. rows_in_one_step aggregates in SQLite and rebuilds the same Rows.
+    sessions = [_list_row(row) for row in holder._read_retrying_ioerr(lambda conn: rows_in_one_step(conn, query, params))]
     # Pinned back-fill runs BEFORE compression projection so a back-filled root
     # projects to its tip like any other row. Do not inherit the archived
     # constraint: the sidebar lists with include_archived=False, and a pin
@@ -1454,7 +1458,7 @@ def list_sessions_rich(
                 {pinned_where}
                 ORDER BY s.started_at DESC
             """
-        for row in holder._read_all(pinned_query, pinned_params):
+        for row in holder._read_retrying_ioerr(lambda conn: rows_in_one_step(conn, pinned_query, pinned_params)):
             s = _list_row(row)
             if s["id"] not in seen_ids:
                 seen_ids.add(s["id"])
