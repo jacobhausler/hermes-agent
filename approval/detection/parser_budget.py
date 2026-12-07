@@ -221,6 +221,44 @@ def substitution_depth(command: str) -> int:
     return deepest
 
 
+# Stop characters per quote state: a superset of the chars at which the branch
+# chain in _scan_shell can yield a non-"char" step or change the quote state.
+# The chain still decides every stop char, so an over-superset only costs one
+# chain run; a missing char would be a behaviour change. Unquoted: quote
+# openers, escapes, substitution openers ($ and `), and `#` only when comments
+# are tracked (the comment branch needs quote is None anyway). Inside double
+# quotes: the closer, escapes, and $/` in "q" subst mode (a ' cannot fire any
+# branch there). Inside single quotes: only the closing quote. Each state's
+# regex and frozenset come from ONE character string, so the membership
+# pre-check and the run search can never disagree.
+def _stop_pair(chars: str) -> tuple[re.Pattern[str], frozenset[str]]:
+    return re.compile("[" + "".join(re.escape(c) for c in chars) + "]"), frozenset(chars)
+
+
+# A run search never looks further than this many chars ahead. Early-exit
+# consumers (_read_shell_word and friends break at the first word end) would
+# otherwise pay one full-text C scan per scan call -- quadratic over a command
+# whose words are re-walked per start -- where the per-char loop only ever
+# lexed what the consumer pulled. A missed search yields one chunk and the
+# outer loop re-checks, so the step stream is unchanged; full-consumption
+# callers pay the same total C work either way (search cost is the distance
+# to the next stop char, capped at the chunk).
+_RUN_CHUNK = 256
+
+
+_STOP_QNONE = {
+    (False, False): _stop_pair("'\"\\"),
+    (True, False): _stop_pair("'\"\\" + "#"),
+    (False, True): _stop_pair("'\"\\" + "$`"),
+    (True, True): _stop_pair("'\"\\" + "$`#"),
+}
+_STOP_QDQ = {
+    False: _stop_pair("\"\\\\"),
+    True: _stop_pair("\"\\\\" + "$`"),
+}
+_STOP_SQ = _stop_pair("'")
+
+
 def _scan_shell(text: str, start: int = 0, end: int | None = None, *, subst: str = "",
                 brace: bool = False, stop_unterminated: bool = False, naive_backtick: bool = False,
                 comments: bool = False):
@@ -235,19 +273,58 @@ def _scan_shell(text: str, start: int = 0, end: int | None = None, *, subst: str
     adds unquoted ``${...}``. An unterminated substitution falls through as plain chars unless
     *stop_unterminated*, which yields ``("subst", i, None, quote)`` and ends the scan (the caller
     descends to *end* itself). *naive_backtick* closes a backtick at the next backtick even if
-    escaped (the quoted-prose masker's historical behavior)."""
+    escaped (the quoted-prose masker's historical behavior).
+    """
     n = len(text) if end is None else end
     quote: str | None = None
     i = start
     budget = active()
+    subst_u = "u" in subst
+    subst_q = "q" in subst
+    # The flags are fixed for the call, so each quote state's stop-char pair is
+    # chosen once, outside the scan.
+    stop_none_re, stop_none_chars = _STOP_QNONE[(bool(comments), subst_u)]
+    stop_dq_re, stop_dq_chars = _STOP_QDQ[subst_q]
+    stop_sq_re, stop_sq_chars = _STOP_SQ
     while i < n:
-        if budget is not None:  # one unit per lexed char; inline, this loop is the hot path
+        # Ordinary runs are located with ONE search and yielded as plain "char"
+        # steps, charged one by one exactly as the per-char loop would charge
+        # them. When text[i] is already a stop char the search is skipped (a
+        # zero-length run), so stop-dense text pays no search per char.
+        if quote is None:
+            stop_re, stop_chars = stop_none_re, stop_none_chars
+        elif quote == '"':
+            stop_re, stop_chars = stop_dq_re, stop_dq_chars
+        else:
+            stop_re, stop_chars = stop_sq_re, stop_sq_chars
+        if text[i] in stop_chars:
+            run_end = i
+        else:
+            limit = i + _RUN_CHUNK
+            if limit > n:
+                limit = n
+            match = stop_re.search(text, i, limit)
+            run_end = limit if match is None else match.start()
+        while i < run_end:
+            if budget is not None:  # one unit per lexed char; inline, this loop is the hot path
+                budget.remaining -= 1
+                if budget.remaining < 0:
+                    raise ParserBudgetExceeded
+            yield ("char", i, i + 1, quote)
+            i += 1
+        if i >= n:
+            return
+        # A stop char: the original per-char branch chain decides its step, with
+        # the same one-unit charge in the same order. The `ch == "#"` and
+        # `ch == "$"` gates are exact: _is_shell_comment_start returns False for
+        # any char other than "#", and both startswith probes require text[i] == ch.
+        if budget is not None:
             budget.remaining -= 1
             if budget.remaining < 0:
                 raise ParserBudgetExceeded
         ch = text[i]
         kind, j = "char", i + 1
-        if comments and quote is None and _is_shell_comment_start(text, i):
+        if comments and quote is None and ch == "#" and _is_shell_comment_start(text, i):
             kind, j = "comment", text.find("\n", i, n)
             if j < 0:
                 j = n
@@ -255,8 +332,9 @@ def _scan_shell(text: str, start: int = 0, end: int | None = None, *, subst: str
             kind, j = "esc", i + 2
         elif ch == quote or (quote is None and ch in "'\""):
             kind = "quote"
-        elif quote != "'" and ("q" if quote else "u") in subst and (
-            ch == "`" or text.startswith("$(", i) or (brace and not quote and text.startswith("${", i))
+        elif quote != "'" and (subst_q if quote else subst_u) and (
+            ch == "`" or (ch == "$" and (
+                text.startswith("$(", i) or (brace and not quote and text.startswith("${", i))))
         ):
             if ch == "`":
                 close = text.find("`", i + 1) + 1 or None if naive_backtick else _scan_backtick_end(text, i)
