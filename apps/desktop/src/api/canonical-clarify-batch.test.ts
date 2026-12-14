@@ -12,6 +12,7 @@ async function submitThrough(capabilities: Record<string, unknown> | null, dial 
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   await new Promise<void>(resolve => server.once('listening', resolve))
   const submits: Record<string, unknown>[] = []
+  const replaces: Record<string, unknown>[] = []
   let advertised = 0
 
   server.on('connection', (socket: any) => {
@@ -34,8 +35,10 @@ async function submitThrough(capabilities: Record<string, unknown> | null, dial 
 
       if (frame.method === 'prompt.submit') { submits.push(frame.params) }
 
-      reply({ admission_id: `a${submits.length}`, ref: { session_id: 's' }, sequence: 1, status: 'queued', outcome: null,
-        authority_epoch: 1, execution_generation: 1 })
+      if (frame.method === 'prompt.replace_queued') { replaces.push(frame.params) }
+
+      reply({ admission_id: `a${submits.length + replaces.length}`, ref: { session_id: 's' }, sequence: 1, status: 'queued',
+        outcome: null, authority_epoch: 1, execution_generation: 1 })
     })
   })
   const client = new HermesGateway()
@@ -46,9 +49,12 @@ async function submitThrough(capabilities: Record<string, unknown> | null, dial 
     // Let the capability answer land before the turn, as the app's boot does.
     await new Promise(resolve => setTimeout(resolve, 20))
     await client.request('prompt.submit', { session_id: 's', text: 'one' })
-    await client.request('prompt.submit', { session_id: 's', text: 'two' })
+    const first = await client.request<{ admission_id: string }>('prompt.submit', { session_id: 's', text: 'two' })
+    // An Edit of the queued row: the replacement admits through the same params as a submit.
+    await client.request('prompt.replace_queued', { session_id: 's', admission_id: first.admission_id,
+      submission_id: 'edit', text: 'two, edited' })
 
-    return submits
+    return { submits, replaces }
   } finally {
     client.close()
 
@@ -59,14 +65,18 @@ async function submitThrough(capabilities: Record<string, unknown> | null, dial 
 }
 
 test('every turn declares clarify_batch to an owner advertising canonical_clarify_batch', async () => {
-  const submits = await submitThrough({ declines_not_shown: true, canonical_clarify_batch: true })
+  const { submits, replaces } = await submitThrough({ declines_not_shown: true, canonical_clarify_batch: true })
   expect(submits.map(params => params.clarify_batch)).toEqual([true, true])
+  // The Edit of a queued row must not change how its clarify renders.
+  expect(replaces.map(params => params.clarify_batch)).toEqual([true])
 })
 
 test('an older owner (no field, or no client.capabilities at all) never sees the key', async () => {
   for (const capabilities of [{ declines_not_shown: true }, null]) {
-    const submits = await submitThrough(capabilities)
+    const { submits, replaces } = await submitThrough(capabilities)
     expect(submits).toHaveLength(2)
+    expect(replaces).toHaveLength(1)
     expect(submits.some(params => 'clarify_batch' in params)).toBe(false)
+    expect(replaces.some(params => 'clarify_batch' in params)).toBe(false)
   }
 })

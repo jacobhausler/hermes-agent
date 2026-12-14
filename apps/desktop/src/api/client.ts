@@ -651,7 +651,10 @@ export class HermesGateway extends JsonRpcGatewayClient {
     // The clarify card answers a whole question set as one form: declared, the owner asks the
     // turn's multi-question clarify as ONE request; undeclared, one card per question. An older
     // owner refuses the unknown key, so it rides only where `client.capabilities` advertised it.
-    if (method === 'prompt.submit' && this.backendClarifyBatch) {
+    // A queued row's Edit resubmits through the same admission params (`prompt.replace_queued`):
+    // the replacement declares it too, so an edit never silently answers its turn's clarify one
+    // card per question.
+    if ((method === 'prompt.submit' || method === 'prompt.replace_queued') && this.backendClarifyBatch) {
       params = { ...params, clarify_batch: true }
     }
 
