@@ -595,10 +595,14 @@ class SessionListEntry:
 
 @dataclass(frozen=True, slots=True)
 class SessionListRow:
-    """The picker columns of one row."""
+    """The picker columns of one row.
+
+    ``created_source`` is the surface that created the session, when the store records one: a local
+    chat is rewritten to ``source='local'`` and keeps its creating surface here."""
 
     session_id: SessionId
     source: str
+    created_source: Optional[str]
     title: Optional[str]
     started_at: float
     ended_at: Optional[float]

@@ -3,11 +3,13 @@
 can never both run as a queued turn and be steered or replaced, and a retry replays the outcome."""
 import asyncio
 from dataclasses import asdict
+from typing import Any
 from types import SimpleNamespace
 
 import pytest
 
 from gateway.session_authority import LiveSession, SessionAuthority
+from gateway.session_queued_controls import queued_controls
 from tests.fixtures.storage_holder import raw_holder
 from tests.gateway.test_session_authority_cancel_settlement import REF, _authority, _submit
 
@@ -246,3 +248,60 @@ async def test_pending_rows_name_the_controls_the_owner_serves(tmp_path, monkeyp
                                                      for r in authority._pending_rows(REF))}
     assert pending['follower'].get('controls') == ['steer', 'replace']
     assert not pending['head'].get('controls'), 'a started row has no queued-row controls'
+
+
+def local_chat(store, sid='s', created='desktop'):
+    """A locally created chat: rewritten to ``source='local'`` with its creating surface kept."""
+    raw_holder(store)._execute_write(lambda conn: conn.execute(
+        "UPDATE sessions SET source='local', created_source=? WHERE id=?", (created, sid)))
+
+
+_TEXT_PAYLOAD: dict[str, Any] = {'text': 'hello', 'surface_v1': {'client': {'kind': 'desktop'}}}
+_ROW: dict[str, Any] = {'target_session_id': 's', 'status': 'queued', 'payload': _TEXT_PAYLOAD}
+
+
+@pytest.mark.parametrize('created', ['desktop', 'gui', 'cli'])
+def test_a_locally_created_interactive_chat_serves_steer_and_edit(tmp_path, monkeypatch, created):
+    """Desktop stores a new chat as ``source='local'`` and keeps the creating surface in
+    ``created_source``; the gate refused on the storage label alone, so every Desktop chat lost both
+    verbs while an older chat stored ``source='desktop'`` kept them."""
+    _db, authority = _authority(tmp_path, monkeypatch)
+    local_chat(authority.persistence, created=created)
+    assert queued_controls(authority, _ROW) == ['steer', 'replace']
+
+
+@pytest.mark.parametrize('created', ['cron', 'a2a', 'bot_room', None])
+def test_a_local_chat_created_by_anything_else_still_serves_none(tmp_path, monkeypatch, created):
+    _db, authority = _authority(tmp_path, monkeypatch)
+    local_chat(authority.persistence, created=created)
+    assert queued_controls(authority, _ROW) == []
+
+
+def test_a_row_declaring_the_batched_clarify_form_is_still_text(tmp_path, monkeypatch):
+    """Desktop commits ``cli_turn_v1`` with every prompt to answer a multi-question clarify as one
+    form. That is how the viewer reads the answer, not turn input: the row is still text."""
+    _db, authority = _authority(tmp_path, monkeypatch)
+    interactive(authority.persistence)
+    row = {**_ROW, 'payload': {**_TEXT_PAYLOAD, 'cli_turn_v1': {'clarify_batch': True}}}
+    assert queued_controls(authority, row) == ['steer', 'replace']
+
+
+@pytest.mark.parametrize('field,value', [
+    ('api_text', 'a voice prefix the turn carries'),
+    ('model_override', {'model': 'other-model'}),
+    ('turn_author', 'human'),
+])
+def test_a_cli_turn_fact_that_changes_what_runs_keeps_the_row_a_whole_turn(tmp_path, monkeypatch, field, value):
+    """A steer transfers the text alone: anything that rewrites the turn's input or its route, or
+    names its author, must keep the row out of both verbs."""
+    _db, authority = _authority(tmp_path, monkeypatch)
+    interactive(authority.persistence)
+    row = {**_ROW, 'payload': {'text': 'hello', 'cli_turn_v1': {'clarify_batch': True, field: value}}}
+    assert queued_controls(authority, row) == []
+
+
+def test_a_row_carrying_an_attachment_lists_no_controls(tmp_path, monkeypatch):
+    _db, authority = _authority(tmp_path, monkeypatch)
+    interactive(authority.persistence)
+    row = {**_ROW, 'payload': {**_ROW['payload'], 'attachments': [{'id': 'image-1'}]}}
+    assert queued_controls(authority, row) == []
