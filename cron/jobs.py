@@ -38,7 +38,7 @@ from cron.jobs_invariants import _validate_job_mode_invariants, validate_schedul
 from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
 from cron.jobs_model_pin import _main_model_pin
 from cron.jobs_normalize import (
-    _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
+    _normalize_alert_state, _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
 )
 from cron import jobs_time, manual_schedule
 from cron.scheduler_ownership import _claim_owner_is_dead
@@ -1731,6 +1731,7 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "no_agent": bool,
     "context_from": _normalize_context_from,
     "failure_deliver": _normalize_failure_deliver,
+    "alert_state": _normalize_alert_state,
     "interpreter": _normalize_job_optional_text,
     "timezone": jobs_time.normalize_timezone,
     "grace_minutes": jobs_time.normalize_grace_minutes,
@@ -1740,6 +1741,7 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
 _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     # [] is an explicit zero-tool allowlist and must survive the update path as [] too (#82010).
     "enabled_toolsets": _normalize_enabled_toolsets,
+    "alert_state": _normalize_alert_state,
     "workdir": lambda v: None if v in {None, "", False} else _normalize_workdir(v),
     "monitor_script": _normalize_job_optional_text,
     "monitor_url": _normalize_job_optional_text,
@@ -1798,6 +1800,7 @@ def create_job(
     monitor_url: Optional[str] = None,
     reasoning_effort: Optional[str] = None,
     failure_deliver: Optional[str] = None,
+    alert_state: Optional[bool] = None,
     catch_up: Optional[bool] = None,
     paused: bool = False,
     paused_reason: Optional[str] = None,
@@ -1907,7 +1910,8 @@ def create_job(
     # jobs.
     for key, value in (
         ("attach_to_session", normalized_attach), ("reasoning_effort", normalized_reasoning_effort),
-        ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
+        ("failure_deliver", f["failure_deliver"]), ("alert_state", f["alert_state"]),
+        ("interpreter", f["interpreter"]),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
         ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
     ):

@@ -261,6 +261,40 @@ def close_incidents_for_recovered_job(job_id: str) -> int:
     return _resolve_open(job_id, "failure_type != ?")
 
 
+def latest_alerted_at(job_id: str) -> Optional[str]:
+    """``alerted_at`` of the job's most recent operator-visible alert, across error signatures.
+
+    Alert-state gating uses this so a continuing failure whose error text drifts each run still
+    respects one reminder window per job instead of minting a fresh incident + ping per signature.
+    """
+    with _transaction() as conn:
+        row = conn.execute(
+            "SELECT alerted_at FROM cron_incidents"
+            " WHERE job_id=? AND state='alerted' AND failure_type != ?"
+            " AND alerted_at IS NOT NULL"
+            " ORDER BY julianday(alerted_at) DESC LIMIT 1",
+            (str(job_id or ""), DELIVERY_FAILURE_TYPE),
+        ).fetchone()
+    return row["alerted_at"] if row is not None else None
+
+
+def has_alerted_incident(job_id: str) -> bool:
+    """True when ``job_id`` has an open, operator-visible failure incident (state ``alerted``).
+
+    Matches ``close_incidents_for_recovered_job``'s scope (delivery-lane incidents are resolved by
+    a clean send instead), so recovery notices only fire for alerts that actually reached the
+    operator. Detected-only incidents (a transient failure withheld by alert-state gating) stay
+    quiet on recovery.
+    """
+    with _transaction() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM cron_incidents"
+            " WHERE job_id=? AND state='alerted' AND failure_type != ? LIMIT 1",
+            (str(job_id or ""), DELIVERY_FAILURE_TYPE),
+        ).fetchone()
+    return row is not None
+
+
 def resolve_delivery_incidents(job_id: str) -> int:
     """Resolve the job's open delivery incidents after a clean send. A successful run resolves
     every other incident before its own send is known, so it must not touch these: otherwise a
