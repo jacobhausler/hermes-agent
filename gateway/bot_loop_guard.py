@@ -16,7 +16,7 @@ import hashlib
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Deque, Dict, Hashable, Tuple
 
 __all__ = ["BotLoopGuard", "BotLoopGuardSettings", "configured_bot_user", "load_settings", "settings_from_config"]
@@ -157,12 +157,17 @@ class BotLoopGuard:
             events.append(now)
             return True, "ok"
 
-    def chain_admit(self, conversation: Hashable, sender: str, text: str, *, is_bot: bool) -> tuple[bool, str]:
+    def chain_admit(self, conversation: Hashable, sender: str, text: str, *, is_bot: bool,
+                    explicitly_addressed: bool = False) -> tuple[bool, str]:
         """Apply the chain rules to one admitted inbound message. Returns ``(allowed, state)``; state is
         ``disabled``, ``human`` (chain reset), ``ok``, ``max_hops``, ``duplicate`` or ``reply_to_reply``."""
         settings = self._settings()
         if not settings.enabled:
             return True, "disabled"
+        if explicitly_addressed:
+            # The sender typed this bot's own mention: a new ask, not an answer to our reply (#151224).
+            # Only the reply rule is skipped; duplicate, max_hops and the traffic budget still apply.
+            settings = replace(settings, bot_replies_expect_reply=True)
         now = self._clock()
         with self._lock:
             self._sweep(now, settings)
