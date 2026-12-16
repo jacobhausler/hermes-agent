@@ -40,7 +40,7 @@ from cron.jobs_model_pin import _main_model_pin
 from cron.jobs_normalize import (
     _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
 )
-from cron import jobs_time
+from cron import jobs_time, manual_schedule
 from cron.scheduler_ownership import _claim_owner_is_dead
 from cron import extra_fire, jobs_error_text, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
@@ -789,9 +789,12 @@ def _interval_schedule(minutes: int) -> dict[str, Any]:
 
 
 def parse_schedule(schedule: str) -> dict[str, Any]:
-    """Parse a schedule string into ``{"kind": "once"|"interval"|"cron", ...}`` with ``run_at`` /
-    ``minutes`` / ``expr``. "30m" and "every 30m" are recurring intervals; "every monday 9am" and
-    "0 9 * * *" are cron; an ISO timestamp is once."""
+    """Parse a schedule string into ``{"kind": "once"|"interval"|"cron"|"manual"|"wake", ...}`` with
+    ``run_at`` / ``minutes`` / ``expr``. "30m" and "every 30m" are recurring intervals; "every
+    monday 9am" and "0 9 * * *" are cron; "manual"/"wake" has no clock (``cron/manual_schedule.py``);
+    an ISO timestamp is once."""
+    if (manual := manual_schedule.parse(schedule)) is not None:
+        return manual
     schedule = schedule.strip()
     original = schedule
     schedule_lower = schedule.lower()
@@ -860,7 +863,8 @@ def parse_schedule(schedule: str) -> dict[str, Any]:
         f"  - One-shot delay: 'in 30m', 'in 2h' (fires once)\n"
         f"  - Weekly/daily: 'every monday 9am', 'weekdays at 9am' (recurring)\n"
         f"  - Cron: '0 9 * * *' (cron expression)\n"
-        f"  - Timestamp: '2026-02-03T14:00:00' (one-shot at time)"
+        f"  - Timestamp: '2026-02-03T14:00:00' (one-shot at time)\n"
+        f"  - No clock: 'manual' or 'wake' (only when run or triggered by an event)"
     )
 
 
@@ -2129,6 +2133,15 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
             # An explicit schedule/lifecycle rewrite supersedes any occurrence the dispatcher
             # left unclaimed — pause/resume/edit must not resurrect a slot from before the edit.
             updated.pop("pending_slot", None)
+        if updated.get("enabled") is True and (
+                _has_pause_marker(updated) or updated.get("paused_reason")):
+            # Enabling a row is authoritative and hot-applicable: clear any pause markers left on
+            # the record so the very next event/fire claim sees it runnable without a wait for the
+            # due-scan self-heal (which would otherwise re-disable the half-paused contradiction).
+            updated["paused_at"] = None
+            updated["paused_reason"] = None
+            if updated.get("state") == "paused":
+                updated["state"] = "scheduled"
         _fill_missing_next_run(updated)
         _reject_terminal_activation(job, updated, job_id)
         jobs[i] = updated
@@ -2436,7 +2449,7 @@ def _advance_after_run(job: dict[str, Any], now: str, *, ladder_rung: bool = Fal
 
     job["next_run_at"] = compute_next_run(
         job["schedule"], now, timezone=job.get("timezone"))
-    if job["next_run_at"] is not None:
+    if job["next_run_at"] is not None or manual_schedule.is_manual(job):
         if job.get("state") != "paused":
             job["state"] = "scheduled"
     elif kind in {"cron", "interval"}:
@@ -2713,13 +2726,22 @@ def claim_job_for_fire(
     ``next_run_at`` so a stale re-delivery cannot re-fire."""
     def apply(jobs, _i, job):
         if is_terminal_job(job) and not _is_recoverable_error_job(job):
+            logger.warning(
+                "Cron fire rejected for job '%s' (%s): job is terminal (%s)",
+                job.get("name", job_id), job_id, job.get("state"))
             return False
         # Both enabled and pause markers must clear — a half-paused record must not claim. ``force``
         # (Trigger-now on a paused job) bypasses the gate and atomically resumes the job below.
         if not force and not is_job_runnable(job):
+            logger.warning(
+                "Cron fire rejected for job '%s' (%s): job is paused/disabled; no run was recorded",
+                job.get("name", job_id), job_id)
             return False
         now = _hermes_now()
         if _claim_is_live(job.get("fire_claim"), now, claim_ttl_seconds):
+            logger.info(
+                "Cron fire rejected for job '%s' (%s): another run holds a live fire claim",
+                job.get("name", job_id), job_id)
             return False  # someone holds a fresh claim
         from cron.occurrences import completed_occurrence, scheduled_instant
 
@@ -2760,11 +2782,11 @@ def claim_job_for_fire(
         job.pop("pending_slot", None)
         if slot := extra_fire.pending_slot(job, now, manual_fire):
             extra_fire.stamp_claim(job, slot)  # off-schedule: the pending occurrence stays
-        elif job.get("schedule", {}).get("kind") in {"cron", "interval"}:
-            nxt = compute_next_run(
-                job["schedule"], now.isoformat(), timezone=job.get("timezone"))
-            if nxt:
-                job["next_run_at"] = nxt
+        elif job.get("schedule", {}).get("kind") in {
+                "cron", "interval", manual_schedule.KIND, manual_schedule.WAKE_KIND}:
+            job["next_run_at"] = compute_next_run(  # manual/wake: the claim owns its run-now stamp
+                job["schedule"], now.isoformat(), timezone=job.get("timezone")) or (
+                None if manual_schedule.is_manual(job) else job.get("next_run_at"))
         save_jobs(jobs)
         return dict(copy.deepcopy(job), _scheduled_instant=instant) if return_job else True
 
@@ -3158,6 +3180,8 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     recurring jobs; then once due: re-anchor stale cron instants, fast-forward missed recurring
     runs, retire/guard one-shots, and finally stamp the run claim / dispatch record."""
     now = scan.now
+    if manual_schedule.is_manual(job):
+        return False
     # Cross-process guard: another process's live one-shot run_claim (younger than TTL) — do NOT
     # re-dispatch. Malformed/future-dated claims (clock/TZ skew) count as stale, never eternally
     # fresh.
@@ -3266,6 +3290,8 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
         try:
             if is_terminal_job(job) and not _is_recoverable_error_job(job):
                 continue
+            if manual_schedule.is_manual(job):
+                continue  # no clock: only a run-now or event fire may run it
             if not job.get("enabled", True):
                 continue
             if _has_pause_marker(job):

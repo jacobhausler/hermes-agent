@@ -253,10 +253,10 @@ def _claim_for_manual_run(job_id: str, log_label: str):
             reason = "Job is already being fired by the scheduler; not run again."
         return None, {"claimed": False, "success": False, "error": reason}
     except Exception as e:
+        # A claim that could not be taken is NOT a run: never mark_job_run here, or a one-shot
+        # sentinel would be retired as "completed" by a fire that never started.
         logger.error("Failed to claim cron job %s for %s: %s", job_id, log_label, e)
-        with contextlib.suppress(Exception):
-            mark_job_run(job_id, False, str(e))
-        return None, {"claimed": True, "success": False, "error": str(e)}
+        return None, {"claimed": False, "success": False, "error": str(e)}
 
 
 def _execute_job_now(job: dict[str, Any], extra_prompt: Optional[str] = None) -> dict[str, Any]:
@@ -1161,7 +1161,7 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
             "schedule": {
                 "type": "string",
                 "type": "string",
-                "description": "REQUIRED for create. Schedule forms: (1) recurring interval — '30m', 'every 2h', 'every hour' (EVERY 30 minutes / 2 hours / hour, forever by default); (2) explicit one-shot by duration — 'in 30m', 'in 2h' (fires ONCE that far from now; use this for 'remind me in N minutes' — do NOT hand-compute an absolute timestamp); (3) natural day/time — 'every monday 9am', 'weekdays at 9am', 'every day at 9am' (recurring weekly/daily); (4) cron syntax — '0 9 * * *' (daily 9am); (5) absolute one-shot — ISO timestamp '2026-06-01T09:00:00'."
+                "description": "REQUIRED for create. Schedule forms: (1) recurring interval — '30m', 'every 2h', 'every hour' (EVERY 30 minutes / 2 hours / hour, forever by default); (2) explicit one-shot by duration — 'in 30m', 'in 2h' (fires ONCE that far from now; use this for 'remind me in N minutes' — do NOT hand-compute an absolute timestamp); (3) natural day/time — 'every monday 9am', 'weekdays at 9am', 'every day at 9am' (recurring weekly/daily); (4) cron syntax — '0 9 * * *' (daily 9am); (5) absolute one-shot — ISO timestamp '2026-06-01T09:00:00'; (6) no clock — 'manual' or 'wake' (enabled, never self-fires; runs only when asked via action='run' or a webhook/jetstream event)."
             },
             "name": {
                 "type": "string",
