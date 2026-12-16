@@ -3386,6 +3386,8 @@ def _finish_compaction_boundary(
     # transcript handling (history_offset=0 + rewrite on the same id) in-place.
     agent._last_compression_attempt_in_place = compacted_in_place
     agent._last_compaction_in_place = compacted_in_place
+    from agent.iteration_budget import enter_implementation_phase
+    enter_implementation_phase(agent)
 
     # Diagnostics only, not provider usage: schema-heavy rough estimates can stay
     # above threshold even after the next real request fits.
