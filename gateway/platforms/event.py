@@ -137,6 +137,10 @@ class MessageEvent:
     # unknown). For adapters whose ``media_urls`` are random cache names (relay); the name is
     # display data only, never a path. Appended for positional compat.
     media_filenames: list[str] = field(default_factory=list)
+    # The sender typed this bot's literal mention (not just a platform reply ping / resolved mention).
+    # A deliberate address is a new ask for the bot loop guard's reply rule (#151224). Appended for
+    # positional compat.
+    inline_mention: bool = False
 
     # Process-local admission receipt, never routing metadata or execution acknowledgement.
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)
