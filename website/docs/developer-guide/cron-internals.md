@@ -99,7 +99,7 @@ Desktop routine inspector) maps each literal explicitly — a consumer must neve
 | `ok` | Agent run succeeded and (if targeted) delivery was confirmed | — |
 | `delivery_queued` | Agent run succeeded; its send was handed to the durable delivery queue and has not settled yet (transitional) | `last_delivery_queued` |
 | `error` | Agent run failed | `last_error` |
-| `delivery_failed` | Agent run succeeded, but the output never reached its target | `last_delivery_error` (`last_error` is `null`) |
+| `delivery_failed` | Agent run succeeded, but the output never reached its target | `last_delivery_error` (`last_error` mirrors the same refusal reason) |
 | `blocked_config` | Pre-dispatch validation refused to burn a run | `last_error` |
 
 ### Queued delivery lifecycle and write-back

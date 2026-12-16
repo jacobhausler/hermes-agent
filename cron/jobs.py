@@ -2368,10 +2368,17 @@ def _record_run_outcome(
     # The transient manual-run context is single-fire: the run that just completed consumed it.
     job.pop("manual_run_prompt", None)
     delivery_failed = isinstance(delivery_error, str) and bool(delivery_error.strip())
-    job["last_status"] = status or (
+    effective_status = status or (
         "error" if not success else ("delivery_failed" if delivery_failed else "ok"))
+    job["last_status"] = effective_status
     cancelled = status == "cancelled"  # an operator stop is not a failure
-    job["last_error"] = None if success or cancelled else jobs_error_text.sanitize_persisted_error(error)
+    if success and effective_status == "delivery_failed":
+        # The agent run succeeded, but the result never reached the target. Surface the
+        # refusal/delivery reason in last_error too, so surfaces that read only last_error
+        # (or monitor it) do not see a permanently failing delivery leg as healthy.
+        job["last_error"] = jobs_error_text.sanitize_persisted_error(delivery_error)
+    else:
+        job["last_error"] = None if success or cancelled else jobs_error_text.sanitize_persisted_error(error)
     if success:
         # Healthy run: drop the alert-once dedup markers so a FUTURE break re-alerts, and clear
         # the forward-failure stamp so it only describes CURRENT auto-fire health.
@@ -2467,8 +2474,9 @@ def mark_job_run(
     (an extra fire, ``cron/extra_fire.py``) bumps nothing and keeps the pending occurrence.
 
     ``delivery_error`` is separate from the agent error: agent succeeded but delivery failed records
-    ``last_status = "delivery_failed"`` (never "ok") while ``failure_streak`` is left alone. An
-    explicit ``status`` (e.g. "blocked_config") overrides the derived value. False when the fence
+    ``last_status = "delivery_failed"`` (never "ok") with the refusal reason mirrored into
+    ``last_error`` (and kept in ``last_delivery_error``) while ``failure_streak`` is left alone.
+    An explicit ``status`` (e.g. "blocked_config") overrides the derived value. False when the fence
     can't be taken, the job is missing, or ``expected_fire_owner`` no longer holds the fire claim.
 
     ``model_unreachable``: this failed run never reached the model (transient network/DNS error,

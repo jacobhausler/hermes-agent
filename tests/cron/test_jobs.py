@@ -773,13 +773,15 @@ class TestMarkJobRun:
         Regression guard for #83993: recording ``last_status="ok"`` made a run
         the user never received look like a quiet success everywhere that keys
         off "ok". The agent error stays independent of the delivery error, and
-        the delivery failure is not an agent failure (no streak).
+        the delivery failure is not an agent failure (no streak). The refusal
+        reason is mirrored into ``last_error`` so surfaces that only read that
+        field do not see a permanently failing delivery leg as healthy.
         """
         job = create_job(prompt="Report", schedule="every 1h")
         mark_job_run(job["id"], success=True, delivery_error="send failed: 502")
         updated = get_job(job["id"])
         assert updated["last_status"] == "delivery_failed"
-        assert updated["last_error"] is None
+        assert updated["last_error"] == "send failed: 502"
         assert updated["last_delivery_error"] == "send failed: 502"
         assert updated["failure_streak"] == 0
 

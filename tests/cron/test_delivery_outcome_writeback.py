@@ -50,8 +50,10 @@ def test_drained_delivery_outcome_is_written_back(tmp_path, monkeypatch, transpo
     row = executions.latest_execution(job["id"])
     if transport_ok:
         assert (saved["last_status"], saved["last_delivery_error"]) == ("ok", None)
+        assert saved["last_error"] is None
         assert row["delivery_outcome"] == "delivered"
     else:
         assert saved["last_status"] == "delivery_failed"
         assert "transport refused" in saved["last_delivery_error"]
+        assert "transport refused" in saved["last_error"]
         assert row["delivery_outcome"] == "failed"
