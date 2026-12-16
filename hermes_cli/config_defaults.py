@@ -2250,9 +2250,9 @@ DEFAULT_CONFIG = {
         # require = the same notices worded as REQUIRED (tooling may gate on it); off = none.
         "fts_optimize_notice": "advise",
         # Slow session-search threshold (ms): searches at/above it log one INFO line with the
-        # routing path (fts5 / trigram / like_scan). 0 logs every search. Bridged to
-        # HERMES_SEARCH_SLOW_MS.
-        "search_slow_ms": 1000,
+        # routing path (fts5 / trigram / like_scan); 0 logs every search. fts_enabled false is the
+        # durable FTS off-switch: the next writer open drops both derived FTS families; search → LIKE.
+        "search_slow_ms": 1000, "fts_enabled": True,
         # Transcript guards (a runaway 100k+ row session can exhaust memory when materialized at
         # once; 0 disables). Max active messages (across the compression lineage) for interactive
         # resume.

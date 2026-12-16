@@ -195,6 +195,24 @@ def routed_sessions_setting(key: str, env_var: str) -> Any:
     return os.environ.get(env_var)
 
 
+def fts_index_enabled() -> bool:
+    """``sessions.fts_enabled`` (default ``True``) for the active home's profile. ``False`` is the
+    durable off-switch for the derived message-search indexes: a writer open drops the FTS families
+    (no sync triggers left, no recreation) and search answers by the LIKE fallback. Read from the
+    profile's config.yaml on every open so every writer path — gateway, CLI, cron, a direct store
+    open — honors the same switch."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        value = ((load_config_readonly() or {}).get("sessions") or {}).get("fts_enabled")
+    except Exception:  # health: allow BLE001 -- an unreadable config keeps FTS on (the default)
+        return True
+    if isinstance(value, bool):
+        return value
+    if value is None or str(value).strip() == "":
+        return True
+    return str(value).strip().lower() not in ("0", "false", "off", "no")
+
+
 class WalUnsupportedError(sqlite3.OperationalError):
     """Raised by :func:`apply_wal_with_fallback` under ``require_wal=True`` when
     the filesystem cannot provide WAL (SQLITE_PROTOCOL raised, or macOS-NFS silent
