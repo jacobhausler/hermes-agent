@@ -472,6 +472,11 @@ class StoreHolder:
                         self._trigram_available = (
                             _fts_table_probe(self, cursor, "messages_fts_trigram") is True
                         )
+                    else:
+                        # No FTS vtable on a read-only handle (including the durable
+                        # sessions.fts_enabled: false teardown): mark search stale so
+                        # readers answer from canonical LIKE instead of returning [].
+                        self._fts_stale = True
                 except BaseException:
                     self._conn = None
                     self._close_connection_quietly(conn)

@@ -74,6 +74,34 @@ def test_off_switch_drops_an_existing_index_at_the_next_writer_open(tmp_path):
         off.close()
 
 
+def test_off_switch_read_only_search_uses_like_fallback(tmp_path):
+    """A read-only search handle must answer from canonical rows after the off-switch drops FTS."""
+    db_path = tmp_path / "seat_state.db"
+    with_index = StoreHolder(db_path=db_path)
+    try:
+        create_session(with_index, session_id="s1", source="cli")
+        append_message(with_index, "s1", role="user", content="read only needle")
+    finally:
+        with_index.close()
+
+    _set_fts_enabled(False)
+    off = StoreHolder(db_path=db_path)
+    try:
+        assert _fts_objects(db_path) == []
+        assert len(search_messages(off, "needle")) == 1
+    finally:
+        off.close()
+
+    reader = StoreHolder(db_path=db_path, read_only=True)
+    try:
+        assert reader._fts_enabled is False
+        assert reader._fts_stale is True
+        hits = search_messages(reader, "needle")
+        assert len(hits) == 1 and hits[0]["session_id"] == "s1"
+    finally:
+        reader.close()
+
+
 def test_off_switch_holds_across_reopens_and_retry_never_rebuilds(tmp_path):
     """A reopened writer stays off, and the housekeeping retry hook does not resurrect the index."""
     db_path = tmp_path / "seat_state.db"
