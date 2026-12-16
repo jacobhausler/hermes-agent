@@ -4,11 +4,12 @@ round 2, finding 3).
 
 The _FINAL_TEXT adoption guard refuses wholesale adoption on split
 turns — correct (#78541: sealed heads would repeat inside the tail) but
-previously absolute: a post-split verifier footer never entered the
+previously absolute: a post-split augmentation never entered the
 ledger, delivered_final_matches() reported a mismatch, and the gateway
-resent the ENTIRE body+footer after the split chunks. Now the strictly
-prefix-extending case appends only the missing suffix to the live tail
-and the ledger; non-prefix rewrites keep the full-resend fallback.
+resent the ENTIRE body+augmentation after the split chunks. Now the
+strictly prefix-extending case appends only the missing suffix to the
+live tail and the ledger; non-prefix rewrites keep the full-resend
+fallback.
 """
 
 import asyncio
@@ -42,7 +43,7 @@ def _make_adapter():
 
 
 BODY = "the split answer body"
-FOOTER = "\n\n⚠️ File-mutation verifier: 1 file(s) were NOT modified this turn."
+SUFFIX = "\n\n— post-stream augmentation note"
 
 
 def _consumer(adapter):
@@ -64,22 +65,22 @@ class TestSplitSuffixReconcile:
         # Simulate an overflow-adopted split mid-turn: heads sealed, the
         # ledger holds full text, _accumulated holds the tail only.
         sc._turn_split_delivery = True
-        sc.finish(BODY + FOOTER)
+        sc.finish(BODY + SUFFIX)
         await task
         # The recorded payload reconciles with the authoritative final —
-        # the gateway will NOT resend the body+footer.
-        assert sc.delivered_final_matches(BODY + FOOTER) is True
-        # And the footer actually reached the platform (rode the final
+        # the gateway will NOT resend the body+suffix.
+        assert sc.delivered_final_matches(BODY + SUFFIX) is True
+        # And the suffix actually reached the platform (rode the final
         # edit/send), rather than reconciling vacuously.
         all_payloads = adapter.send_calls + [
             e["content"] for e in adapter.edit_calls
         ]
-        assert any(FOOTER.strip() in p for p in all_payloads)
+        assert any(SUFFIX.strip() in p for p in all_payloads)
         # The body was NOT re-delivered whole after the split: no payload
-        # equals the full body+footer via a fresh send while heads were
+        # equals the full body+suffix via a fresh send while heads were
         # already on screen — the suffix rode the existing tail.
         assert all(
-            p.startswith(BODY) or FOOTER.strip() in p for p in all_payloads
+            p.startswith(BODY) or SUFFIX.strip() in p for p in all_payloads
         )
 
     @pytest.mark.asyncio
@@ -104,6 +105,6 @@ class TestSplitSuffixReconcile:
         task = asyncio.create_task(sc.run())
         sc.on_delta(BODY)
         await asyncio.sleep(0.06)
-        sc.finish(BODY + FOOTER)
+        sc.finish(BODY + SUFFIX)
         await task
-        assert sc.delivered_final_matches(BODY + FOOTER) is True
+        assert sc.delivered_final_matches(BODY + SUFFIX) is True

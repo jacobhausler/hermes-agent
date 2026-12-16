@@ -32,6 +32,7 @@ from gateway.response_filters import (
     is_intentional_silence_response as _is_intentional_silence_response,
     is_partial_silence_marker as _is_partial_silence_marker,
     ends_with_partial_silence_marker as _ends_with_partial_silence_marker,
+    strip_chat_final_artifacts as _strip_chat_final_artifacts,
     strip_trailing_silence_marker as _strip_trailing_silence_marker)
 from gateway.stream_consumer_directives import has_pending_media_directive, strip_image_tags_for_display
 from gateway.stream_consumer_fences import ensure_closed_code_fences
@@ -1151,5 +1152,6 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
     def _display_text(text: str) -> str:
         """``_clean_for_display`` without the redaction: for per-tick checks and for frames
         already redacted incrementally (``_redact_settled_text``)."""
-        return _strip_trailing_silence_marker(
-            strip_image_tags_for_display(_BasePlatformAdapter.strip_media_directives_for_display(text)))
+        cleaned = _BasePlatformAdapter.strip_media_directives_for_display(text)
+        cleaned = strip_image_tags_for_display(cleaned)
+        return _strip_chat_final_artifacts(_strip_trailing_silence_marker(cleaned))

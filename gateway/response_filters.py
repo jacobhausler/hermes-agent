@@ -6,6 +6,7 @@ not what should be persisted in conversation history.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from typing import Any, Optional
 
@@ -104,6 +105,171 @@ def strip_trailing_silence_marker(response: Any) -> Any:
         return response
     head, tail = _split_trailing_line(response)
     return head if head.strip() and is_intentional_silence_response(tail) else response
+
+
+# The agent appends a path-bearing verifier advisory to the final answer; chat surfaces omit
+# it at delivery time (the transcript/CLI diagnostic keeps it). Match the English literal and
+# the active locale's header template so renamed/translated headers cannot drift back in.
+def _file_mutation_footer_header_res() -> list[re.Pattern[str]]:
+    patterns = [re.compile(r"^\s*(?:⚠️|⚠)?\s*File-mutation verifier\b.*$", re.MULTILINE)]
+    try:
+        from agent.i18n import t
+        sentinel = "\x00FILE_COUNT\x00"
+        header = t("explainer.file_mutation.header", count=sentinel)
+        if sentinel in header:
+            before, after = header.split(sentinel, 1)
+            patterns.insert(0, re.compile(
+                r"^\s*" + re.escape(before) + r"\d+" + re.escape(after) + r"\s*$",
+                re.MULTILINE,
+            ))
+    except Exception:
+        pass
+    return patterns
+
+
+def strip_file_mutation_verifier_footer(response: Any) -> Any:
+    """Remove the trailing ``File-mutation verifier`` advisory from a chat answer.
+
+    The footer carries host file paths and first error previews; it is an internal diagnostic
+    appended by ``agent/turn_finalizer.py``, not prose the model wrote. Strip only the
+    trailing block: a header quoted mid-answer with prose after it stays untouched.
+    """
+    if not isinstance(response, str) or not response:
+        return response
+    if "⚠" not in response and "File-mutation verifier" not in response:
+        return response
+    for pattern in _file_mutation_footer_header_res():
+        matches = list(pattern.finditer(response))
+        if not matches:
+            continue
+        match = matches[-1]
+        prefix = response[:match.start()]
+        if prefix and not prefix.endswith("\n"):
+            continue
+        tail_lines = response[match.end():].splitlines()
+        if any(line.strip() and line.lstrip()[0] not in "•-*…" for line in tail_lines):
+            continue
+        return prefix.rstrip()
+    return response
+
+
+_PREFACE_FILLER = (
+    r"(?:(?:sure|okay|ok|alright|got it|great question|good question|happy to help|"
+    r"of course|no problem|understood|will do|hold on|hang on|one moment|one sec|one second)"
+    r"[\s,.;:!—–\-]+)*"
+)
+_PREFACE_ADVERB = r"(?:(?:quickly|just|first|then|now|please|go ahead and)\s+)*"
+_PREFACE_ACTION = (
+    r"(?:check(?:\s+on|\s+out)?|look\s+(?:at|into|over|through|up|for)|look|"
+    r"take\s+a\s+(?:quick\s+)?look(?:\s+at)?|have\s+a\s+(?:quick\s+)?look(?:\s+at)?|"
+    r"do(?:\s+a\s+(?:quick\s+)?(?:check|look|scan|review|search|pass))?|"
+    r"investigate|inspect|"
+    r"read(?:\s+through)?|review|search(?:\s+for)?|find|locate|open|run|test|verify|confirm|"
+    r"debug|fix|trace|dig(?:\s+into)?|pull|grab|fetch|scan|examine|analy[sz]e|see|"
+    r"think(?:\s+about)?|work\s+on|handle|go\s+(?:through|over)|start|begin|try|follow\s+up)"
+)
+_PREFACE_GERUND = (
+    r"(?:checking(?:\s+on|\s+out)?|looking\s+(?:at|into|over|through|for)|looking|"
+    r"taking\s+a\s+(?:quick\s+)?look(?:\s+at)?|having\s+a\s+(?:quick\s+)?look(?:\s+at)?|"
+    r"doing(?:\s+a\s+(?:quick\s+)?(?:check|look|scan|review|search|pass))?|"
+    r"investigating|inspecting|"
+    r"reading(?:\s+through)?|reviewing|searching(?:\s+for)?|finding|locating|opening|running|"
+    r"testing|verifying|confirming|debugging|fixing|tracing|digging(?:\s+into)?|pulling|grabbing|"
+    r"fetching|scanning|examining|analy[sz]ing|seeing|thinking(?:\s+about)?|working\s+on|handling|"
+    r"going\s+(?:through|over)|starting|beginning|trying|following\s+up)"
+)
+_PREFACE_WORD = r"[a-z0-9_/\-]+(?:\.[a-z0-9_/\-]+)*"
+_BARE_PROGRESS_NOUN = (
+    r"(?:logs?|files?|tests?|code|config|configuration|repo|repository|docs?|documentation|"
+    r"output|results?|status|errors?|issue|bugs?|details?|data|message|thread|request|task)"
+)
+_PREFACE_OBJECT = (
+    r"(?:\s+(?:(?:into|at|over|through|for|on)\s+)?"
+    r"(?:this|that|it|them|those|these|everything|"
+    r"(?:this|that|those|these)\s+" + _PREFACE_WORD + r"(?:\s+" + _PREFACE_WORD + r"){0,3}|"
+    r"(?:what|whether|if|how|why)\s+[a-z0-9_,'’\- ]{1,40}|"
+    + _BARE_PROGRESS_NOUN + r"|"
+    r"(?:the|your|my|our|a|an)\s+" + _PREFACE_WORD + r"(?:\s+" + _PREFACE_WORD + r"){0,3}))?"
+)
+_PREFACE_TAIL = (
+    r"(?:\s+(?:(?:first|now|right\s+now|right\s+away|real\s+quick|quickly|for\s+you|please|"
+    r"asap|in\s+a\s+moment|"
+    r"(?:for|about|on)\s+(?:this|that|it)|"
+    r"and\s+(?:then\s+)?(?:get\s+back\s+to\s+you|report\s+back|let\s+you\s+know|"
+    r"follow\s+up|come\s+back)|"
+    r"and\s+(?:then\s+)?(?:" + _PREFACE_ACTION + r"|summari[sz]e|report)|"
+    r"to\s+(?:see|find\s+out|confirm|verify)\s+(?:what|whether|if|how|why)\s+"
+    r"[a-z0-9_,'’\- ]{1,60})))*"
+)
+_PREFACE_SUBJECT = (
+    r"(?:let me|let['’]s|i['’]ll|i will|i['’]m going to|i am going to|"
+    r"i['’]m gonna|i['’]m about to)"
+)
+_PROGRESS_PREFACE_LINE_RE = re.compile(
+    r"^" + _PREFACE_FILLER
+    + r"(?:"
+    + _PREFACE_SUBJECT + r"\s+" + _PREFACE_ADVERB + _PREFACE_ACTION + _PREFACE_OBJECT + _PREFACE_TAIL
+    + r"|i['’]m\s+" + _PREFACE_ADVERB + _PREFACE_GERUND + _PREFACE_OBJECT + _PREFACE_TAIL
+    + r"|" + _PREFACE_ADVERB + _PREFACE_GERUND + _PREFACE_OBJECT + _PREFACE_TAIL
+    + r"|i['’]m on it|on it|working on it|one moment|one sec|one second|just a moment|"
+      r"just a second|give me a (?:moment|sec|second)(?: please)?|hold on|hang tight|stand by"
+    + r")"
+    + r"(?:\s+please)?"
+    + r"\s*[.!?…—–\-,:;]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_progress_preface_line(line: str) -> bool:
+    candidate = line.strip().strip("*_~`").strip()
+    if not candidate or len(candidate) > 280 or "?" in candidate:
+        return False
+    return bool(_PROGRESS_PREFACE_LINE_RE.fullmatch(candidate))
+
+
+def strip_leading_progress_preface(response: Any) -> Any:
+    """Drop recognized progress-only preface line(s) from the start of a chat answer.
+
+    A line counts only when it is *entirely* an intent-to-act acknowledgement (``Let me check
+    the logs.``, ``I'll look into that.``, ``On it!``) and is followed by more text or a line
+    break. Legitimate first lines (``I'll be there at 5.``, ``Let me know if you need
+    anything.``, ``Checking the results: 42 failures.``) are left byte-identical.
+    """
+    if not isinstance(response, str) or not response:
+        return response
+    remaining = response
+    stripped_any = False
+    while True:
+        lines = remaining.splitlines(keepends=True)
+        first = 0
+        while first < len(lines) and not lines[first].strip():
+            first += 1
+        if first >= len(lines):
+            break
+        line = lines[first]
+        if not _is_progress_preface_line(line.rstrip("\r\n")):
+            break
+        rest_lines = lines[first + 1:]
+        content = 0
+        while content < len(rest_lines) and not rest_lines[content].strip():
+            content += 1
+        has_more = any(item.strip() for item in rest_lines[content:])
+        if not has_more and not line.endswith(("\n", "\r")):
+            break
+        remaining = "".join(rest_lines[content:])
+        stripped_any = True
+        if not remaining.strip():
+            return ""
+    return remaining if stripped_any else response
+
+
+def strip_chat_final_artifacts(response: Any) -> Any:
+    """Chat-surface final-answer hygiene: omit internal verifier footers and leading progress
+    prefaces while preserving the substantive answer and ordinary first lines."""
+    if not isinstance(response, str) or not response:
+        return response
+    cleaned = strip_file_mutation_verifier_footer(response)
+    return strip_leading_progress_preface(cleaned)
 
 
 def ends_with_partial_silence_marker(text: Any) -> bool:

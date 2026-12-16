@@ -4,9 +4,8 @@
 Three invariants:
 
 1. ``finish(final_text=...)`` makes the finalize payload the AUTHORITATIVE
-   completed final_response — post-stream augmentation (file-mutation
-   verifier footer) rides the seal/final edit instead of arriving via a
-   separate corrective send (live finding #11).
+   completed final_response — post-stream augmentation rides the seal/final
+   edit instead of arriving via a separate corrective send (live finding #11).
 
 2. Interim sends (commentary) from the consumer carry ``_interim_send``
    metadata, and the relay adapter's seal-interception ignores them — a
@@ -75,19 +74,16 @@ class TestConsumerDeclaredFinal:
         task = asyncio.create_task(sc.run())
         sc.on_delta("streamed answer body")
         await asyncio.sleep(0.06)
-        # Turn completes; turn_finalizer appended the verifier footer.
-        final_with_footer = (
-            "streamed answer body\n\n"
-            "⚠️ File-mutation verifier: 1 file(s) were NOT modified this turn."
-        )
-        sc.finish(final_with_footer)
+        # Turn completes; the finalizer appended a post-stream augmentation.
+        final_with_note = "streamed answer body\n\n— post-stream augmentation note"
+        sc.finish(final_with_note)
         await task
 
-        # The turn-final send carried the COMPLETE footer-bearing final.
+        # The turn-final send carried the COMPLETE augmented final.
         assert adapter.send_calls, "expected a turn-final send"
-        assert adapter.send_calls[-1]["content"] == final_with_footer
+        assert adapter.send_calls[-1]["content"] == final_with_note
         # And the recorded payload reconciles → gateway suppression is safe.
-        assert sc.delivered_final_matches(final_with_footer) is True
+        assert sc.delivered_final_matches(final_with_note) is True
 
     @pytest.mark.asyncio
     async def test_finish_bare_keeps_legacy_behavior(self):
