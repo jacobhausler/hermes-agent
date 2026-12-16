@@ -53,6 +53,12 @@ _LIVE_WAIT_SECONDS = 300
 # A live owner may run a turn past one wait window, but each waiting runner holds ~46 MB and the
 # sender's notify slot: past this the runner reports pending (do not resend) and exits.
 _LIVE_WAIT_MAX_SECONDS = 30 * 60
+# A `target_busy` refusal is transient (another turn or surface holds the target Bot Chat): the
+# background runner retries with capped exponential backoff, then discards the undelivered payload
+# and wakes the sender with a final notice. Four attempts: 1s, 2s, 4s (7s total by default).
+_BUSY_RETRY_ATTEMPTS = 4
+_BUSY_RETRY_BASE_SECONDS = 1.0
+_BUSY_RETRY_MAX_SECONDS = 8.0
 
 # '<peer>/<agent>' — peer names are lowercase (``hermes peer`` normalizes them).
 _PEER_TARGET_RE = re.compile(r"^([a-z0-9][a-z0-9_-]{0,63})/([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})$")
@@ -727,19 +733,78 @@ def _runner_argv(args: list[str]) -> tuple[Optional[str], str, str, list[str]] |
     return author, rest[0], rest[1], rest[2:]
 
 
+def _is_target_busy(exc: BaseException) -> bool:
+    """Whether *exc* is the structured ``target_busy`` delivery refusal."""
+    reason = str(getattr(exc, "reason", "") or "").strip()
+    return reason == "target_busy" or "target_busy" in str(exc).lower()
+
+
+def _busy_backoff_seconds(attempt: int) -> float:
+    """Delay before retrying after failed attempt *attempt* (1-based), exponentially capped."""
+    return min(_BUSY_RETRY_MAX_SECONDS, _BUSY_RETRY_BASE_SECONDS * (2 ** max(0, attempt - 1)))
+
+
+def _call_with_busy_backoff(attempt_fn: Any) -> tuple[Any, Optional[BaseException], int]:
+    """Run ``attempt_fn``, retrying ``target_busy`` with bounded exponential backoff.
+
+    Returns ``(result, None, attempts)`` on the first normal return, or
+    ``(None, exc, attempts)`` when the attempt budget is exhausted on target_busy.
+    Every non-busy exception propagates immediately.
+    """
+    limit = max(1, int(_BUSY_RETRY_ATTEMPTS))
+    for attempt in range(1, limit + 1):
+        try:
+            return attempt_fn(), None, attempt
+        except Exception as exc:
+            if not _is_target_busy(exc):
+                raise
+            if attempt >= limit:
+                return None, exc, attempt
+            delay = _busy_backoff_seconds(attempt)
+            logger.warning("Bot DM delivery target busy (attempt %d/%d); retrying in %.1fs: %s",
+                           attempt, limit, delay, exc)
+            time.sleep(delay)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _discard_busy_payload(dm_file: str) -> None:
+    """Remove the undelivered payload and its pinned intent after the busy retry budget is spent."""
+    for path in (_live_intent_file(dm_file), dm_file):
+        _unlink_dm_file(path)
+
+
+def _busy_discard_payload(dm_file: str, exc: BaseException, attempts: int) -> str:
+    """Final-discard notice printed when bounded target_busy retries are exhausted."""
+    detail = str(exc).strip() or "target_busy: the target Bot Chat is busy"
+    return json.dumps({
+        "status": "failed",
+        "reason": "target_busy",
+        "delivery_id": _dm_delivery_id(dm_file),
+        "attempts": attempts,
+        "discarded": True,
+        "error": (f"{detail} — gave up after {attempts} attempt(s) with exponential backoff; "
+                  "the message was NOT delivered and its pending payload was discarded. "
+                  "Resend once the teammate's Bot Chat is free."),
+    })
+
+
 def _run_delivery(argv: list[str], dm_file: str, *, stdin_file: bool,
                   profile_home: Path | None = None, author: Optional[dict] = None) -> int:
     """Admit local DMs only through the profile authority; retain uncertain intent.
 
-    The optional peer stdin transport remains an explicit remote route, never a
-    fallback after local admission. Background processes wait for delivery only.
+    A ``target_busy`` refusal is retried with bounded exponential backoff; on exhaustion the
+    undelivered payload is discarded and the final-discard notice is printed (the background
+    runner's stdout is the sender's completion notification). The optional peer stdin transport
+    remains an explicit remote route, never a fallback after local admission. Background processes
+    wait for delivery only.
     """
     # The live consumer owns turn admission; never compete for its CLI lease.
     if not stdin_file:
         home = profile_home or _local_delivery_home(argv)
         if home is not None or os.path.exists(_live_intent_file(dm_file)):
             try:
-                record = _admit_live_dm(home, dm_file, author)
+                record, busy, attempts = _call_with_busy_backoff(
+                    lambda: _admit_live_dm(home, dm_file, author))
             except LiveTargetHeldError as exc:
                 print(_settled_no_send(dm_file, exc))  # the owner settled the id: drop the payload too
                 return 1
@@ -748,6 +813,11 @@ def _run_delivery(argv: list[str], dm_file: str, *, stdin_file: bool,
                 return 1
             except Exception as exc:
                 print(_live_outcome_unknown(dm_file, exc))
+                return 1
+            if busy is not None:
+                notice = _busy_discard_payload(dm_file, busy, attempts)
+                _discard_busy_payload(dm_file)
+                print(notice)
                 return 1
             if record is not None:
                 return _wait_live_dm(record["profile_home"], record["delivery_id"], dm_file=dm_file)
@@ -792,14 +862,18 @@ def _start_delivery(argv: list[str], content: str, label: str, *, stdin_file: bo
     """Create a DM file and transfer its cleanup ownership to the runner."""
     dm_file = _write_dm_file(content)
     if profile_home is not None:
+        record = None
         try:
             record = _admit_live_dm(profile_home, dm_file, author)
         except LiveTargetUnavailableError as exc:
             return _settled_no_send(dm_file, exc)
         except Exception as exc:
-            return json.dumps({"status": "ambiguous", "delivery_id": _dm_delivery_id(dm_file),
-                "error": f"Live delivery admission could not be confirmed: {exc}. Do not resend.",
-                "evidence_file": dm_file})
+            if not _is_target_busy(exc):
+                return json.dumps({"status": "ambiguous", "delivery_id": _dm_delivery_id(dm_file),
+                    "error": f"Live delivery admission could not be confirmed: {exc}. Do not resend.",
+                    "evidence_file": dm_file})
+            # Busy before admission: hand the payload to the background runner, which retries
+            # the same delivery with bounded backoff and a final-discard notice on exhaustion.
         if record is not None:
             if wake == "none":
                 # The admission is durable at the owner and nothing waits for its reply: the intent and
@@ -1020,7 +1094,15 @@ def _delivery_main(args: list[str]) -> int:
         profile_home = None
         if len(argv) >= 2 and argv[0] == "--profile-home":
             profile_home, argv = Path(argv[1]), argv[2:]
-        return _run_delivery(argv, dm_file, stdin_file=mode == "stdin", profile_home=profile_home, author=author)
+        result, busy, attempts = _call_with_busy_backoff(
+            lambda: _run_delivery(argv, dm_file, stdin_file=mode == "stdin",
+                                  profile_home=profile_home, author=author))
+        if busy is not None:
+            notice = _busy_discard_payload(dm_file, busy, attempts)
+            _discard_busy_payload(dm_file)
+            print(notice)
+            return 1
+        return result
     except Exception as exc:
         # Every refusal ships a typed reason on stdout so the completion notification carries it
         # back to the sender (#93091), with the same vocabulary-guarded classification the relay
