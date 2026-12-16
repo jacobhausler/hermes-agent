@@ -874,6 +874,8 @@ def cron_edit(args):
     print(f"  Skills: {', '.join(updated['skills'])}" if updated.get("skills") else
           "  Skills: none")
     _print_job_details(updated)
+    for warning in result.get("warnings") or []:
+        print(color(f"⚠ {warning}", Colors.YELLOW))
     return 0
 
 

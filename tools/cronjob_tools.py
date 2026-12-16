@@ -57,6 +57,7 @@ from cron.job_args import (
     _repeat_display,
     _resolve_cron_context_deliver,
     _split_monitor_arg,
+    _script_repurpose_warning,
     _validate_bot_chat_deliver,
     _validate_context_from_refs,
     _validate_cron_base_url,
@@ -1012,8 +1013,11 @@ def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
     updated = update_job(job["id"], updates)
     _notify_provider_jobs_changed_safe()
     # An update can switch modes or delivery — echo the same guidance as create.
-    return _dumps(_with_guidance(
-        {"success": True, "job": _format_job(updated)}, updated, _normalize_deliver_param(a["deliver"])))
+    result: dict[str, Any] = {"success": True, "job": _format_job(updated)}
+    warning = _script_repurpose_warning(job, updated)
+    if warning:
+        result["warnings"] = [warning]
+    return _dumps(_with_guidance(result, updated, _normalize_deliver_param(a["deliver"])))
 
 
 _JOBLESS_ACTIONS = {"create": _action_create, "list": _action_list}
