@@ -4,6 +4,8 @@ Real authority + SQLite. Without an ``ended_at`` writer on the gateway path, sou
 open forever and the ended-session guard keeps prune/archive away from them.
 """
 from types import SimpleNamespace
+import threading
+import time
 
 import pytest
 from tests.fixtures.storage_read import session_row
@@ -127,3 +129,124 @@ async def test_acp_session_left_mid_turn_ends_once_its_fifo_drains(tmp_path, mon
         assert session_row(authority.persistence, rows['gui'][1])['ended_at'] is None, 'only ACP sessions end on idle'
     finally:
         store.close_all_db_handles()
+
+
+def test_end_idle_acp_sessions_stops_between_sessions_when_cancelled(monkeypatch):
+    """A shutdown lease expiry stops the idle-ACP pass at the next session / before any read."""
+    from gateway import session_acp_lifecycle as life
+
+    cancel, ended = threading.Event(), []
+
+    def end_one(authority, session_id):
+        ended.append(session_id)
+        cancel.set()
+        return True
+
+    monkeypatch.setattr(life, 'authority_persistence', lambda authority: SimpleNamespace(
+        bindings=SimpleNamespace(local_session_ids=lambda: ['s1', 's2', 's3'])))
+    monkeypatch.setattr(life, 'end_idle_acp_session', end_one)
+    assert life.end_idle_acp_sessions(object(), cancel=cancel) == 1
+    assert ended == ['s1'], 'the pass kept ending sessions after cancel was set'
+    cancel.set()
+    assert life.end_idle_acp_sessions(object(), cancel=cancel) == 0
+    assert ended == ['s1'], 'a cancelled pass reached the store'
+
+
+@pytest.mark.asyncio
+async def test_shutdown_acp_end_is_bounded_when_local_receipt_blocks(tmp_path, monkeypatch):
+    """The settle used to call end_idle_acp_sessions synchronously: a receipt read queued behind a
+    held writer lock wedged stop until the shutdown watchdog killed the process (est-05sao)."""
+    import asyncio
+    from gateway import run
+    from gateway.config import GatewayConfig
+    from gateway.run_runtime import STOP_TAIL_RESERVE_SECONDS, settle_gateway_runtime
+    from gateway.session import SessionStore
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_controls import AuthorityConnection
+    from gateway.session_local import create_local_session
+    from persistence.sqlite.authority import _local
+
+    monkeypatch.setattr(run, '_load_gateway_config', lambda: {'platform_toolsets': {'acp': []}})
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    revoked, stopped = [], []
+
+    async def stop_api(handle):
+        stopped.append(handle)
+
+    monkeypatch.setattr('gateway.run_api.stop_gateway_api', stop_api)
+    runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False,
+                             _cached_agent_for=lambda route: None,
+                             session_ticket_store=SimpleNamespace(revoke=lambda: revoked.append(True)),
+                             session_api=SimpleNamespace())
+    runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
+    authority = await initialize_session_authority(runner, profile_id='fixture', instance_id='owner')
+    blocked, release, done = threading.Event(), threading.Event(), threading.Event()
+    original = _local.local_receipt
+
+    def blocking(holder, session_id):
+        blocked.set()
+        try:
+            release.wait(10)
+            return original(holder, session_id)
+        finally:
+            done.set()
+
+    try:
+        viewer = AuthorityConnection(authority, object(), {'user_id': 'human', 'profile_id': 'fixture'})
+        ref = create_local_session(authority, viewer.actor, {
+            'request_id': 'blocked', 'source': 'acp', 'cwd': str(tmp_path), 'model': 'frozen', 'toolsets': []})
+        target = authority.persistence.bindings.receipt(ref.session_id).entry['session_id']
+        monkeypatch.setattr(_local, 'local_receipt', blocking)
+        started = time.monotonic()
+        await asyncio.wait_for(
+            settle_gateway_runtime(runner, budget=STOP_TAIL_RESERVE_SECONDS + 0.25), 5)
+        elapsed = time.monotonic() - started
+        assert blocked.is_set(), 'the shutdown ACP pass never reached the blocked receipt read'
+        assert elapsed < 2.0, f'settle waited {elapsed:.2f}s on a blocked ACP end'
+        assert revoked == [True] and stopped == [runner.session_api], 'teardown stalled behind the ACP end'
+        assert session_row(authority.persistence, target)['ended_at'] is None, 'blocked ACP work did not end the row'
+    finally:
+        release.set()
+        done.wait(5)
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_settle_skips_acp_end_when_the_settle_lease_is_exhausted(monkeypatch):
+    """After the authority wait spends the settle window (the 05:04 drain), the ACP pass is skipped
+    with the tail reserve intact and the remaining stop steps still run."""
+    import asyncio
+    from gateway import run_runtime
+
+    revoked, stopped = [], []
+
+    async def stop_api(handle):
+        stopped.append(handle)
+
+    monkeypatch.setattr('gateway.run_api.stop_gateway_api', stop_api)
+    called = []
+    monkeypatch.setattr('gateway.session_acp_lifecycle.end_idle_acp_sessions',
+                        lambda authority, **kwargs: called.append(authority))
+    authority = SimpleNamespace(profile_id='p', sessions={}, _managed_workers={}, pending_stops={}, adopted={})
+    runner = SimpleNamespace(session_authority=authority, session_ticket_store=SimpleNamespace(
+                                 revoke=lambda: revoked.append(True)), session_api=SimpleNamespace())
+    authority.runner = runner
+    awaits = asyncio.Event()
+
+    async def late_turn():
+        await awaits.wait()
+
+    turn = asyncio.create_task(late_turn())
+    authority.sessions['s'] = SimpleNamespace(
+        task=turn, route='r', event_stream=SimpleNamespace(execution={'execution_generation': 1}))
+    monkeypatch.setattr(run_runtime, 'TURN_SETTLE_SECONDS', 0.15)
+    try:
+        started = time.monotonic()
+        await asyncio.wait_for(
+            run_runtime.settle_gateway_runtime(runner, budget=run_runtime.STOP_TAIL_RESERVE_SECONDS + 0.15), 5)
+        assert time.monotonic() - started < 2.0
+        assert called == [], 'ACP end ran after the settle lease was spent'
+        assert revoked == [True] and stopped == [runner.session_api]
+    finally:
+        awaits.set()
+        await asyncio.gather(turn, return_exceptions=True)
