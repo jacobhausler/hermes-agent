@@ -440,6 +440,78 @@ def _validate_cron_script_path(script: Optional[str]) -> Optional[str]:
     return None
 
 
+def _script_ref_key(script: Optional[str]) -> Optional[str]:
+    """Comparable identity for a cron script reference (resolved under HERMES_HOME/scripts/)."""
+    text = _normalize_optional_job_value(script)
+    if not text:
+        return None
+    try:
+        from pathlib import Path
+        from hermes_constants import get_hermes_home
+        path = Path(text).expanduser()
+        if not path.is_absolute():
+            path = get_hermes_home() / "scripts" / path
+        return str(path.resolve(strict=False))
+    except Exception:
+        return text
+
+
+def _script_repurpose_warning(
+    job: dict[str, Any], updated: dict[str, Any]
+) -> Optional[str]:
+    """Warn when an in-place update detaches an OLD ``script=`` with no other live owner.
+
+    A cron job's id can be repurposed to a different script (or have its script cleared)
+    without noticing that the OLD script is no longer scheduled anywhere. Deterministic
+    write legs inside that old script (drain/mint/fold-style side effects) then stop with
+    no scheduler trigger and no visible error. This is a save-time, non-blocking guard:
+    it returns one warning string only when the script changed and no other enabled,
+    non-terminal cron job still references the OLD script via script/monitor_script.
+    Inactive references (paused/disabled/terminal jobs) are named so the caller can see
+    they are not live owners. Best-effort — never breaks the update.
+    """
+    old_script = _normalize_optional_job_value(job.get("script"))
+    if not old_script:
+        return None
+    new_script = _normalize_optional_job_value(updated.get("script"))
+    old_key = _script_ref_key(old_script)
+    if old_key is None or old_key == _script_ref_key(new_script):
+        return None
+    try:
+        from cron.jobs import is_job_runnable, load_jobs
+        others = [j for j in load_jobs() if j.get("id") != job.get("id")]
+    except Exception:
+        others = []
+    live_refs: list[str] = []
+    inactive_refs: list[str] = []
+    for other in others:
+        refs = {_script_ref_key(other.get("script")),
+                _script_ref_key(other.get("monitor_script"))}
+        if old_key not in refs:
+            continue
+        label = f"{other.get('name') or other.get('id')} ({other.get('id')})"
+        is_live = (
+            is_job_runnable(other)
+            and effective_job_state(other) not in {"completed", "error"}
+        )
+        (live_refs if is_live else inactive_refs).append(label)
+    if live_refs:
+        return None
+    job_label = f"{job.get('name') or job.get('id')} ({job.get('id')})"
+    replacement = f"script '{new_script}'" if new_script else "no script"
+    inactive = (
+        f" Only inactive reference(s) remain: {', '.join(inactive_refs)}."
+        if inactive_refs else ""
+    )
+    return (
+        f"Script repurpose warning: job {job_label} detached OLD script "
+        f"'{old_script}' (now {replacement}), and no other live cron job references "
+        f"'{old_script}'.{inactive} Enumerate any deterministic-write legs in the OLD "
+        "(drain/mint/fold-style writes) and confirm each still has another live owner — "
+        "an orphaned leg will stop being triggered by this job."
+    )
+
+
 def _apply_continuity(
     context_from: Optional[str | list[str]],
     continuity: bool) -> Optional[list[str]]:

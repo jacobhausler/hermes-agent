@@ -716,6 +716,11 @@ def _update_cron_job_sync(job_id: str, body: CronJobUpdate, profile: Optional[st
         raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if isinstance(job, dict):
+        from cron.job_args import _script_repurpose_warning
+        warning = _script_repurpose_warning(existing, job)
+        if warning:
+            job = {**job, "warnings": [warning]}
     return _found(job)
 
 
