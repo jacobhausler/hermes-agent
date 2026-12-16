@@ -32,7 +32,9 @@ from __future__ import annotations
 import json
 import secrets
 import logging
+from collections import OrderedDict
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 from tools.browser_vault_context import plugin_errors_as_refusal, saved_origins, snapshot_refusal, write_backend_code
 
@@ -239,6 +241,75 @@ def _focus_bound_origin(task_id: str, origin: str, kind: str) -> Optional[str]:
     return (origin or focused.get("url")) if focused.get("ok") else None
 
 
+def _active_tab_diagnostic(task_id: str) -> Optional[str]:
+    """The active tab for an unreadable-origin refusal, named so a seat self-heals (navigate the tab
+    it is actually driving) instead of re-running a deterministic refusal: "navigate to the login
+    page" cannot say which page the tool is on. Only the origin appears — never the path, query or
+    userinfo, which can carry tokens and identifiers — or the scheme when the URL has no host. None
+    when the tab cannot answer the read at all, which leaves the refusal as it was."""
+    res = _eval_js(task_id, "window.location.href")
+    if not res.get("success"):
+        return None
+    href = str(res.get("result") or "").strip().strip('"').strip("'")
+    if not href:
+        return None
+    if href == "about:blank":
+        return "about:blank"
+    try:
+        from agent.vault_store import normalize_origin
+
+        return normalize_origin(href)
+    except Exception:
+        scheme = urlsplit(href).scheme.lower()
+        return f"a {scheme}: page" if scheme else "an unreadable URL"
+
+
+# Defense-in-depth against a seat retrying a deterministic refusal with identical arguments (measured
+# in the field: the same refused call back to back, stopped only by the loop warning). Every
+# origin-guard refusal records the (task, action, item, tab context) it issued on; a second identical
+# call whose page context has not moved returns a hard stop instead of the plain refusal again.
+# In-memory and bounded: a restart re-allows one retry, and an old entry evicts the oldest.
+_REFUSED_ORIGIN_GUARDS: OrderedDict[tuple[str, str, str, str], str] = OrderedDict()
+_MAX_REFUSED_ORIGIN_GUARDS = 128
+
+
+def _guard_refusal(task_id: str, action: str, handle: str, tab_context: str,
+                   refusal: dict[str, Any]) -> dict[str, Any]:
+    """Return an origin-guard refusal through the identical-retry breaker: the first occurrence records
+    and passes through; an identical repeat of a recorded refusal returns the hard stop instead."""
+    key = (task_id, action, handle, tab_context)
+    prior = _REFUSED_ORIGIN_GUARDS.get(key)
+    if prior is not None:
+        _REFUSED_ORIGIN_GUARDS.move_to_end(key)
+        return {"success": False, "error_type": "identical_retry",
+                "error": (f"Identical retry of this refused vault fill: {prior} Neither the call nor the "
+                          "active tab changed, so this call cannot return a different answer: move the "
+                          "tab to the site's login page (or fix the item's bound origins), then call once.")}
+    _REFUSED_ORIGIN_GUARDS[key] = str(refusal.get("error") or "")
+    while len(_REFUSED_ORIGIN_GUARDS) > _MAX_REFUSED_ORIGIN_GUARDS:
+        _REFUSED_ORIGIN_GUARDS.popitem(last=False)
+    return refusal
+
+
+def _disarm_guard(task_id: str, handle: str) -> None:
+    """A guard passing proves the seat acted on the refusal; forget this item's recorded refusals."""
+    for key in [k for k in _REFUSED_ORIGIN_GUARDS if k[0] == task_id and k[2] == handle]:
+        del _REFUSED_ORIGIN_GUARDS[key]
+
+
+def _unreadable_page_refusal(task_id: str, no_page_error: str, *, action: str,
+                             handle: str = "-") -> dict[str, Any]:
+    """The refusal when no page origin could be read. The bare refusal names the active tab
+    (origin-only, ``_active_tab_diagnostic``) so the seat knows where it stands, and both go through
+    the identical-retry breaker under ``action``/``handle``."""
+    refusal: dict[str, Any] = {"success": False, "error": no_page_error}
+    detail = _active_tab_diagnostic(task_id)
+    if detail:
+        refusal["error"] = f"{no_page_error} Active tab: {detail}."
+        refusal["active_tab"] = detail
+    return _guard_refusal(task_id, action, handle, detail or "unreadable", refusal)
+
+
 def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> str | dict[str, Any]:
     """The origin guard every fill of a stored secret (password, one-time code, card, address) passes
     BEFORE the backend resolves any value: the page origin when it is one of the item's saved origins,
@@ -247,19 +318,22 @@ def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> str | dict[s
     which re-asserts it inside the page immediately before the write (navigation between check and fill)."""
     allowed = saved_origins(meta)
     if not allowed:
-        return {"success": False, "error_type": "no_origin",
-                "error": f"Vault item {meta.id!r} has no bound origin; {meta.kind} items are filled only on "
-                         "the site they were saved for."}
+        return _guard_refusal(task_id, probe_kind, meta.id, "no-binding",
+                              {"success": False, "error_type": "no_origin",
+                               "error": f"Vault item {meta.id!r} has no bound origin; {meta.kind} items are filled only on "
+                                        "the site they were saved for."})
     page_origin = next((o for o in (_focus_bound_origin(task_id, c, probe_kind) for c in allowed) if o), None)
     page_origin = page_origin or _current_page_origin(task_id)
     if not page_origin:
-        return {"success": False,
-                "error": "Could not determine the current page origin. Navigate to the login page first."}
+        return _unreadable_page_refusal(task_id, "Could not determine the current page origin. Navigate to the login page first.",
+                                        action=probe_kind, handle=meta.id)
     if page_origin not in allowed:
-        return {"success": False, "error_type": "origin_mismatch",
-                "error": (f"Refused: current page origin ({page_origin}) does not match the vault item's bound "
-                          f"origin(s) ({', '.join(allowed)}). Vault fills only run on the exact origin(s) the "
-                          "credential was saved for.")}
+        return _guard_refusal(task_id, probe_kind, meta.id, page_origin,
+                              {"success": False, "error_type": "origin_mismatch",
+                               "error": (f"Refused: current page origin ({page_origin}) does not match the vault item's bound "
+                                         f"origin(s) ({', '.join(allowed)}). Vault fills only run on the exact origin(s) the "
+                                         "credential was saved for.")})
+    _disarm_guard(task_id, meta.id)
     return page_origin
 
 
@@ -350,7 +424,9 @@ def browser_vault_save_login(label: str = "", task_id: Optional[str] = None) -> 
     _focus_bound_origin(effective_task_id, "", "login")
     origin = _current_page_origin(effective_task_id)
     if not origin:
-        return json.dumps({"success": False, "error": "Open the site's login page first; the login is saved for that page's origin."})
+        return json.dumps(_unreadable_page_refusal(
+            effective_task_id, "Open the site's login page first; the login is saved for that page's origin.",
+            action="save_login"))
     prompt = get_save_login_prompt_callback()
     if prompt is None or not can_prompt_here():
         return json.dumps({"success": False, "error_type": "prompt_unavailable",
@@ -420,7 +496,8 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
         _focus_bound_origin(effective_task_id, "", "otp")
         origin = _current_page_origin(effective_task_id)
         if not origin:
-            return json.dumps({"success": False, "error": "No page with a code field is open."})
+            return json.dumps(_unreadable_page_refusal(effective_task_id, "No page with a code field is open.",
+                                                       action="enter_code"))
     site = origin.split("://", 1)[-1]
 
     nonce = secrets.token_hex(8)
