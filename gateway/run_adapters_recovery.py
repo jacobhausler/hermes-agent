@@ -463,6 +463,26 @@ class GatewaySecondaryReconnectMixin:
                 raise
         return connected
 
+    def _note_raised_secondary_platform(self, profile_name: str, platform: Platform, exc: BaseException) -> None:
+        """A secondary platform whose ``_create_adapter`` raised: stamp fatal actionable state with the
+        exception summary so the failure is visible in ``hermes status`` instead of only in the log."""
+        summary = f"{type(exc).__name__}: {exc}".strip()
+        if len(summary) > 300:
+            summary = summary[:297] + "..."
+        logger.error(
+            "[MULTIPLEX] Profile '%s': _create_adapter('%s') raised: %s",
+            profile_name, platform.value, summary, exc_info=True,
+        )
+        self._update_platform_runtime_status(
+            f"{profile_name}:{platform.value}", platform_state="fatal",
+            error_code="adapter_unavailable",
+            error_message=(
+                f"adapter creation raised {summary}; fix the platform/plugin error, then restart "
+                "the gateway (this platform does not retry automatically)."
+            ),
+            needs_attention=True,
+        )
+
     def _note_unbuilt_secondary_platform(self, profile_name: str, platform: Platform, heals: bool) -> None:
         """A secondary platform whose ``_create_adapter`` returned None at startup: say why, stamp its
         ``<profile>:<platform>`` status, and queue it when it can heal (no plugin registered it in this
@@ -519,7 +539,11 @@ class GatewaySecondaryReconnectMixin:
             # A re-armed plugin import + register() joins its load deadline: run it off the event loop,
             # in this profile's scope (the registry keeps deferred loaders per profile home).
             await self._run_in_executor_with_context(platform_registry.get, platform.value)
-            adapter = await self._create_adapter_off_loop_deps(platform, profile_config)
+            try:
+                adapter = await self._create_adapter_off_loop_deps(platform, profile_config)
+            except Exception as exc:
+                self._note_raised_secondary_platform(profile_name, platform, exc)
+                return None, None
             if adapter is None:
                 if self._adapter_may_heal(platform, profile_config):
                     logger.info("Secondary %s: no adapter yet (profile: %s)", platform.value, profile_name)
