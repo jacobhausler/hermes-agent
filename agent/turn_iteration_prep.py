@@ -44,6 +44,37 @@ ITERATION_BUDGET_WARNING_TEMPLATE = (
     "solely because of this warning."
 )
 
+IMPLEMENTATION_PHASE_CHECKPOINT = (
+    "[SYSTEM NOTICE — implementation phase] Context compression recovery: research phase is over. "
+    "Implement and post the result now — make the real tool call (write/edit/commit/post) with the "
+    "reserved iterations instead of gathering more context."
+)
+
+
+def _maybe_inject_implementation_checkpoint(agent: Any, messages: Any) -> bool:
+    """Append the one-shot implementation checkpoint to the newest unpersisted tool result."""
+    if getattr(agent, "_interrupt_requested", False):
+        return False
+    if not getattr(agent, "_implementation_checkpoint_pending", False):
+        return False
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+    for msg in reversed(messages):
+        if not (isinstance(msg, dict) and msg.get("role") == "tool"):
+            continue
+        # Only the current live tail is mutable; an older turn may already be cached.
+        if msg.get(_DB_PERSISTED_MARKER):
+            return False
+        existing = msg.get("content", "")
+        if isinstance(existing, str):
+            msg["content"] = existing + f"\n\n{IMPLEMENTATION_PHASE_CHECKPOINT}"
+        elif isinstance(existing, list) or existing is None:
+            msg["content"] = [*(existing or []), {"type": "text", "text": IMPLEMENTATION_PHASE_CHECKPOINT}]
+        else:
+            return False
+        agent._implementation_checkpoint_pending = False
+        return True
+    return False
+
 
 def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
     """Append the opt-in one-shot warning to the newest tool result."""
@@ -186,6 +217,7 @@ def prepare_iteration(
         _maybe_inject_run_budget_wrapup(agent, messages)
 
     # Appended to the newest tool result; never a synthetic user/system row.
+    _maybe_inject_implementation_checkpoint(agent, messages)
     _maybe_inject_iteration_budget_warning(agent, messages)
 
     request_logger = getattr(agent, "logger", None) or logger  # same name as the origin module
@@ -409,11 +441,17 @@ def begin_iteration(
         # Exhaustion retains one toolless grace call regardless of whether an opt-in
         # checkpoint was emitted; the warning never extends the hard budget.
         agent._budget_grace_call = False
-    elif not agent.iteration_budget.consume():
-        _turn_exit_reason = "budget_exhausted"
-        if not agent.quiet_mode:
-            agent._safe_print(f"\n⚠️  Iteration budget exhausted ({agent.iteration_budget.used}/{agent.iteration_budget.max_total} iterations used)", diagnostic=True)
-        return _verdict("break")
+    else:
+        budget = getattr(agent, "iteration_budget", None)
+        research_exhausted = getattr(budget, "research_exhausted", None)
+        if callable(research_exhausted) and research_exhausted():
+            from agent.iteration_budget import enter_implementation_phase
+            enter_implementation_phase(agent)
+        if not agent.iteration_budget.consume():
+            _turn_exit_reason = "budget_exhausted"
+            if not agent.quiet_mode:
+                agent._safe_print(f"\n⚠️  Iteration budget exhausted ({agent.iteration_budget.used}/{agent.iteration_budget.max_total} iterations used)", diagnostic=True)
+            return _verdict("break")
     return _verdict("fallthrough")
 
 
@@ -496,6 +534,8 @@ def apply_retry_restarts(
     if _retry.restart_with_compressed_messages:
         api_call_count -= 1
         agent.iteration_budget.refund()
+        from agent.iteration_budget import enter_implementation_phase
+        enter_implementation_phase(agent)
         # Compression restarts count toward the retry limit so a compression that
         # shrinks messages but not enough can't loop forever.
         retry_count += 1

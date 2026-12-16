@@ -170,6 +170,8 @@ def run_preflight_compression(
                 v.pending_moa_prepared_request = None
         else:
             _reset_retry_state_after_compaction(agent)
+            from agent.iteration_budget import enter_implementation_phase
+            enter_implementation_phase(agent)
             # Re-baseline the flush cursor: rotation returns None (child flushes
             # whole); in-place returns list(messages) — None would re-append
             # persisted rows. See conversation_history_after_compression().
@@ -349,6 +351,8 @@ def compress_after_tool_results(
             conversation_history = conversation_history_after_compression(
                 agent, messages, conversation_history
             )
+            from agent.iteration_budget import enter_implementation_phase
+            enter_implementation_phase(agent)
             if _should_skip_model_call_for_reference_handoff(messages, user_message):
                 logger.info(
                     "Skipping post-tool compaction model call: "
