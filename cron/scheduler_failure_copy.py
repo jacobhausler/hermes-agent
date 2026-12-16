@@ -45,6 +45,12 @@ def is_storage_contention(text: str) -> bool:
     return classify_persistence_error(text) == "locked"
 
 
+def http_status_code_in_text(text: str) -> Optional[int]:
+    """Whole-token HTTP status code after HTTP/Error code/status, else None."""
+    match = _HTTP_STATUS_IN_TEXT.search(text or "")
+    return int(match.group(1)) if match else None
+
+
 def classify_cron_failure_reason(text: str) -> str:
     """``FailoverReason`` value for a cron failure string (``"unknown"`` when unclassifiable).
 
@@ -60,7 +66,13 @@ def classify_cron_failure_reason(text: str) -> str:
     exc = exc_cls(text)
     if status:
         exc.status_code = int(status.group(1))
-    return classify_api_error(exc).reason.value
+    verdict = classify_api_error(exc).reason.value
+    # Some providers answer a bare 404 body like ``model: claude-opus`` without a
+    # model-not-found phrase; on a model-shaped 404 that is still an unresolved model.
+    if verdict == "unknown" and status and status.group(1) == "404" and re.search(
+            r"\bmodel\b", text or "", re.IGNORECASE):
+        return "model_not_found"
+    return verdict
 
 
 # What happened, per reason: the one gloss table shared with subagent notices lives in
@@ -112,11 +124,85 @@ _PROVIDER_FAILURE_ACTION["guardrail_blocked"] = (
 _DEFAULT_FAILURE_ACTION = "Run it again with `hermes cron run {job_id}`, or edit it with `hermes cron edit {job_id}`."
 
 
+def configured_model_names(cfg: Any = None) -> list[str]:
+    """Valid model-pin names from this seat's config: aliases, their concrete ids, and defaults.
+
+    A cron pin may name a configured ``model.aliases`` / ``model_aliases:`` alias or a literal
+    model id. On an unresolved-pin 404 we list these so the operator can correct the pin without
+    guessing. Never raises: diagnostics must not break failure delivery.
+    """
+    if cfg is None:
+        try:
+            from hermes_cli.config import load_config_readonly
+            cfg = load_config_readonly() or {}
+        except Exception:
+            cfg = {}
+    if not isinstance(cfg, dict):
+        return []
+    names: list[str] = []
+    seen: set[str] = set()
+
+    def add(value: Any) -> None:
+        text = str(value or "").strip()
+        if not text or text.lower() in seen:
+            return
+        seen.add(text.lower())
+        names.append(text)
+
+    model_cfg = cfg.get("model")
+    if isinstance(model_cfg, dict):
+        nested = model_cfg.get("aliases")
+        if isinstance(nested, dict):
+            for alias, value in nested.items():
+                add(alias)
+                if isinstance(value, dict):
+                    add(value.get("model"))
+                elif isinstance(value, str):
+                    target = value.strip()
+                    add(target)
+                    if "/" in target:
+                        add(target.split("/", 1)[1])
+        for key in ("default", "model", "name"):
+            add(model_cfg.get(key))
+    elif isinstance(model_cfg, str):
+        add(model_cfg)
+    top = cfg.get("model_aliases")
+    if isinstance(top, dict):
+        for alias, entry in top.items():
+            add(alias)
+            if isinstance(entry, dict):
+                add(entry.get("model"))
+    cron_cfg = cfg.get("cron")
+    if isinstance(cron_cfg, dict):
+        add(cron_cfg.get("model"))
+    return names
+
+
+def _unresolved_pin_action(
+    job_id: str, model_pin: Optional[str], valid_names: Optional[list[str]],
+) -> str:
+    base = f"Pick another model with `hermes cron edit {job_id} --model <name>`."
+    pin = str(model_pin or "").strip()
+    if not pin:
+        return base
+    names = [str(n).strip() for n in (valid_names or []) if str(n).strip()]
+    listed = ", ".join(names) if names else (
+        "none configured under `model.aliases` / `model_aliases` — use a literal model id")
+    return (
+        f"The unresolved cron model pin {pin!r} is not a configured alias or a model the provider "
+        f"serves. A pin may be a literal model id or an alias from `model.aliases` / "
+        f"`model_aliases` (resolved like `/model`); valid names: {listed}. {base}"
+    )
+
+
 def provider_failure_notice(
     job_name: str, job_id: str, reason: str, *, backup_provider_phrase: str, provider: Any = None,
+    model_pin: Optional[str] = None, valid_model_names: Optional[list[str]] = None,
 ) -> Optional[str]:
     """The notice for a provider-shaped ``reason``, or None when the reason is not one.
-    ``provider`` is the job's pinned slug (if any) so the auth action names its exact sign-in."""
+    ``provider`` is the job's pinned slug (if any) so the auth action names its exact sign-in.
+    ``model_pin``/``valid_model_names`` enrich a model-not-found notice when the job pins a
+    model: the pin is named as unresolved and the seat's valid names are listed."""
     cause = _provider_failure_cause(reason)
     if cause is None:
         return None
@@ -126,13 +212,16 @@ def provider_failure_notice(
             f"`hermes cron run {job_id}` tries now."
         )
     else:
-        template = _PROVIDER_FAILURE_ACTION.get(reason, _DEFAULT_FAILURE_ACTION)
-        relogin = ""
-        if "{relogin}" in template:  # only the auth copy names a command; skip the lookup otherwise
-            from agent.turn_failure_copy import relogin_command_hint
+        if reason == "model_not_found":
+            action = _unresolved_pin_action(job_id, model_pin, valid_model_names)
+        else:
+            template = _PROVIDER_FAILURE_ACTION.get(reason, _DEFAULT_FAILURE_ACTION)
+            relogin = ""
+            if "{relogin}" in template:  # only the auth copy names a command; skip the lookup otherwise
+                from agent.turn_failure_copy import relogin_command_hint
 
-            relogin = relogin_command_hint(provider)
-        action = template.format(job_id=job_id, relogin=relogin)
+                relogin = relogin_command_hint(provider)
+            action = template.format(job_id=job_id, relogin=relogin)
     return (
         f"⚠️ Cron '{job_name}' failed: {cause}. {action} "
         f"Run log: `hermes cron runs {job_id}`."

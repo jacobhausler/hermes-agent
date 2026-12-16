@@ -96,9 +96,10 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         help="Absolute path for the job to run from. Injects AGENTS.md / CLAUDE.md / .cursorrules from that directory and uses it as the cwd for terminal/file/code_exec tools. Omit to preserve old behaviour (no project context files).",
     )
     cron_create.add_argument("--model",
-        help="Pin this job to a specific inference model (user-owned; the "
-            "agent's cronjob tool cannot set this). Omit to follow "
-            "cron.model, then the main agent model (`hermes model`), at fire time.")
+        help="Pin this job to a model (user-owned; the agent's cronjob tool cannot set "
+            "this): a literal model id or a configured alias from `model.aliases` / "
+            "`model_aliases` (aliases resolve like `/model` at fire time). Omit to "
+            "follow cron.model, then the main agent model (`hermes model`), at fire time.")
     cron_create.add_argument("--pin", dest="pinned", action="store_true", default=None,
         help="Lock the CURRENT main agent model (and its provider) onto this job so later "
             "`hermes model` changes never touch it. Ignored when --model is given.")
@@ -176,9 +177,10 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         help="Absolute path for the job to run from (injects AGENTS.md etc. and sets terminal cwd). Pass empty string to clear.",
     )
     cron_edit.add_argument("--model",
-        help="Pin this job to a specific inference model (user-owned; the "
-            "agent's cronjob tool cannot set this). Pass empty string to "
-            "clear the pin and follow cron.model, then the main agent model.")
+        help="Pin this job to a model (user-owned; the agent's cronjob tool cannot set "
+            "this): a literal model id or a configured alias from `model.aliases` / "
+            "`model_aliases` (aliases resolve like `/model` at fire time). Pass empty "
+            "string to clear the pin and follow cron.model, then the main agent model.")
     _pin = cron_edit.add_mutually_exclusive_group()
     _pin.add_argument("--pin", dest="pinned", action="store_true", default=None,
         help="Lock the CURRENT main agent model (and its provider) onto this job.")

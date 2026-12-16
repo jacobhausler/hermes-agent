@@ -30,6 +30,8 @@ All of this is available to Hermes itself through the `cronjob_manage` tool, so 
 - **`cron.model` / `cron.model_provider`** — a cron-fleet default: every unpinned job runs on this model, independent of your chat model. Set it once (`hermes config set cron.model <name>`) and switching your chat model with `hermes model` or `/model` never touches your cron fleet.
 - **Main agent model** — when neither of the above is set, a job runs on whatever `hermes model` / `/model` is set to **at the moment it fires**. Change your main model and every unpinned job follows on its next run.
 
+A pin (and `cron.model` / the main model default) accepts either a **literal model id** (`anthropic/claude-opus-5-5`) or a **configured alias** from `model.aliases` / `model_aliases:` (`--model claude-opus`). Aliases resolve through the same startup resolver sessions use, at fire time, so editing the alias updates future runs. If a pinned model 404s at the provider, the cron failure notice names the unresolved cron model pin and lists the valid configured names.
+
 Whichever provider a job resolves to, its provider-specific request settings (e.g. `request_overrides` such as `extra_body`/`extra_headers` for custom providers) carry into the scheduled run just like an interactive session.
 
 `hermes setup --portal` is the lowest-friction option for unattended runs since OAuth refresh is automatic. See [Nous Portal](../../integrations/nous-portal.md).
