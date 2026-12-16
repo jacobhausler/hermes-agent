@@ -732,6 +732,7 @@ def _action_create(a: dict[str, Any]) -> str:
             grace_minutes=a["grace_minutes"],
             pinned=bool(a["pinned"]),
             failure_deliver=_resolve_cron_context_deliver(_normalize_deliver_param(a["failure_deliver"])),
+            alert_state=a["alert_state"],
             catch_up=a["catch_up"], wrap_response=_wrap_response_override(a["wrap_response"]),
             **({"paused": a["paused"], "paused_reason": a["paused_reason"]}
                if a["paused"] is not False or a["paused_reason"] is not None else {}))
@@ -887,6 +888,8 @@ def _update_core_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[st
                 return bot_chat_error
             _norm_fd = _resolve_cron_context_deliver(_norm_fd)
         updates["failure_deliver"] = _norm_fd
+    if a["alert_state"] is not None:
+        updates["alert_state"] = bool(a["alert_state"])
     if a["catch_up"] is not None:
         updates["catch_up"] = a["catch_up"]
     if a["wrap_response"] is not None:
@@ -1086,6 +1089,7 @@ def cronjob(
     monitor_url: Optional[str] = None,
     reasoning_effort: Optional[str] = None,
     failure_deliver: Optional[str | list[str]] = None,
+    alert_state: Optional[bool] = None,
     catch_up: Optional[bool] = None,
     wrap_response: Optional[bool | str] = None,  # bool, or the tool's on / off / inherit
     session_id: Optional[str] = None,
@@ -1179,6 +1183,10 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
                 "type": "string",
                 "description": "Optional override target for FAILURE notices only (same grammar as deliver). When set, engine failure/interruption notices go here instead of the deliver target; 'local' suppresses them entirely (state still recorded in cron list/run history). Use for jobs delivering into shared channels where failure noise is unwanted. Omit = failures follow deliver (default). On update, '' clears."
             },
+            "alert_state": {
+                "type": "boolean",
+                "description": "Opt-in alert-state policy for noisy monitors. true: hold a failure notice until N consecutive failures (cron.alert_state_failures, default 3), then send one alert; keep the existing reminder cooldown while red; send one recovery line on the first healthy run even when stdout is blank. false/omit = current per-failure incident behavior."
+            },
             "skills": {
                 "type": "array",
                 "items": {"type": "string"},
@@ -1258,7 +1266,7 @@ def check_cronjob_requirements() -> bool:
 # create/edit --model`, hand-edited jobs) — the agent must not point unattended spend at a
 # different model. Programmatic callers of cronjob() itself retain the parameters.
 _HANDLER_FORWARDED_ARGS = (
-    "job_id", "prompt", "schedule", "name", "repeat", "deliver", "failure_deliver", "skill", "skills", "reason",
+    "job_id", "prompt", "schedule", "name", "repeat", "deliver", "failure_deliver", "alert_state", "skill", "skills", "reason",
     "script", "context_from", "continuity", "enabled_toolsets", "workdir", "no_agent", "attach_to_session",
     "paused_reason", "pinned", "timezone", "grace_minutes", "catch_up", "wrap_response")
 

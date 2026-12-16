@@ -1050,6 +1050,28 @@ Semantics:
 - `{"wakeAgent": false}` on the last line → silent tick (same gate LLM jobs use).
 - No tokens, no model, no provider fallback — the job never touches the inference layer.
 
+#### Alert-state delivery for noisy monitors
+
+A watchdog whose stdout is pure deltas (empty when healthy, a line when a threshold trips)
+should not ping on a single transient failure. Set `alert_state: true` on the job
+(`hermes cron create/edit --alert-state`, `--no-alert-state` to clear, or `alert_state=true` on
+the `cronjob_manage` tool) to switch it to state-change delivery on the existing incident rail:
+
+- A failure below **N consecutive failures** stays quiet; the Nth consecutive failure sends
+  **one** alert.
+- While the job stays red, repeats respect the `cron.failure_repeat_alert_hours` reminder window
+  even when the error text drifts between runs (one window per job, not per signature).
+- The first healthy run after an alert sends **one recovery line**, even when its stdout is
+  empty (the blank no_agent tick is normally silent).
+- Without an alert there is no recovery line — a job that never alerted stays quiet on green.
+
+```yaml
+cron:
+  alert_state_failures: 3   # consecutive failures before the first alert; min 1
+```
+
+The policy is opt-in per job; jobs without it keep the per-failure incident behaviour above.
+
 `.sh` / `.bash` files run under `bash` from `PATH` when available, otherwise `/bin/bash` (important on Windows Git Bash). Anything else runs under the current Python interpreter (`sys.executable`). `script` is always a **file**, never a command line: `--script "echo hi"` is refused at creation (write the command into `~/.hermes/scripts/hi.sh` and pass `hi.sh`). Scripts must resolve inside `$HERMES_HOME/scripts/` — relative names, absolute paths, and `~`-prefixed paths are accepted when the resolved target stays in that directory; paths that escape it are rejected. A Python `script` or `monitor_script` can also pin a user-managed venv (for packages the Hermes runtime doesn't carry) by passing `--interpreter ~/venvs/.../bin/python` at create/edit time — see [Using your own Python environment](../../guides/cron-script-only.md#using-your-own-python-environment). The Hermes-managed venv stays Hermes-owned; nothing is installed or restored automatically. The subprocess environment is sanitized (`_sanitize_subprocess_env`), so provider API credentials and other Hermes-managed secrets are **not** inherited by cron scripts.
 
 #### Giving a script a credential

@@ -81,6 +81,11 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         help="Skip the LLM entirely — run --script on schedule and deliver "
             "its stdout directly. Empty stdout = silent. Classic watchdog "
             "pattern (memory alerts, disk alerts, CI pings).")
+    _flag(cron_create, "--alert-state", dest="alert_state", default=None,
+        help="Opt-in alert-state policy: hold failure notices until N consecutive failures "
+            "(cron.alert_state_failures, default 3), then one alert; keep the existing reminder "
+            "cadence while red; emit one recovery line on the first healthy run even with blank "
+            "stdout. Good for monitor/watchdog scripts whose stdout is delta-only.")
     cron_create.add_argument("--monitor-script", dest="monitor_script",
         help="Monitor mode: path to a cheap source script under "
             "~/.hermes/scripts/ that runs each tick BEFORE the agent. "
@@ -163,6 +168,12 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
             "existing script on the job).")
     cron_edit.add_argument("--agent", dest="no_agent", action="store_const", const=False,
         help="Disable no-agent mode on this job (reverts to LLM-driven execution).")
+    _alert_state = cron_edit.add_mutually_exclusive_group()
+    _alert_state.add_argument("--alert-state", dest="alert_state", action="store_const",
+        const=True, default=None,
+        help="Enable alert-state policy (hold transient failures, alert at N consecutive, one recovery line).")
+    _alert_state.add_argument("--no-alert-state", dest="alert_state", action="store_const",
+        const=False, help="Disable alert-state policy on this job.")
     cron_edit.add_argument(
         "--continuity", dest="continuity", action="store_const", const=True, default=None,
         help="Turn on run-to-run continuity: each run sees the job's own "

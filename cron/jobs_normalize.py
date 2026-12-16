@@ -26,6 +26,28 @@ def _normalize_context_from(value: Any) -> Optional[list[str]]:
     return _normalize_str_list(value) if isinstance(value, list) else None
 
 
+def _normalize_alert_state(value: Any) -> Optional[bool]:
+    """Opt-in alert-state policy flag. Accepts JSON booleans and CLI-ish strings; empty clears."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if not text:
+            return None
+        if text in {"1", "true", "yes", "on", "state-change", "on-state-change"}:
+            return True
+        if text in {"0", "false", "no", "off", "none"}:
+            return False
+        raise ValueError(
+            "alert_state must be true/false (or on-state-change) — "
+            f"got {value!r}.")
+    if isinstance(value, int):
+        return bool(value)
+    raise ValueError(f"alert_state must be a boolean — got {value!r}.")
+
+
 def _normalize_failure_deliver(value: Any) -> Optional[str]:
     """failure_deliver shares deliver's value grammar; flatten str/list like the tool layer's
     _normalize_deliver_param for direct create_job callers. Semantic validation happens at

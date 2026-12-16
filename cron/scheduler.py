@@ -135,6 +135,58 @@ def _fallback_chain_phrase(job: Optional[dict] = None) -> str:
     )
 
 
+def _alert_state_enabled(job: dict) -> bool:
+    """Opt-in job policy (``alert_state: true``): announce only after N consecutive failures,
+    keep the existing reminder cadence while red, and emit one recovery line on the first healthy
+    run. Absent/false keeps the per-failure incident behavior unchanged."""
+    return bool(job.get("alert_state"))
+
+
+DEFAULT_ALERT_STATE_FAILURES = 3
+
+
+def _alert_state_failure_threshold() -> int:
+    """``cron.alert_state_failures`` (default 3): consecutive failures before the first alert
+    under the alert-state policy. Clamped to at least 1 so a misconfigured zero cannot silence a
+    job forever."""
+    from cron.jobs import _cron_config_number
+
+    n = _cron_config_number("alert_state_failures", DEFAULT_ALERT_STATE_FAILURES, int)
+    return max(1, int(n))
+
+
+def _alert_state_below_threshold(job: dict) -> bool:
+    """True when this failure has not yet reached N consecutive failures. Delivery runs BEFORE
+    mark_job_run records this run, so the current streak is stored ``failure_streak`` + 1."""
+    streak = int(job.get("failure_streak") or 0) + 1
+    return streak < _alert_state_failure_threshold()
+
+
+def _alert_state_reminder_withheld(job: dict) -> bool:
+    """True while ANY operator alert for this job is inside the reminder cooldown. The incident
+    rail's own cooldown is per error signature; alert-state red is a job state, so changing error
+    text mid-outage must not re-ping every tick."""
+    try:
+        from cron.incidents import latest_alerted_at
+
+        alerted_at = latest_alerted_at(job["id"])
+        return bool(alerted_at) and _repeat_alert_withheld({"alerted_at": alerted_at})
+    except Exception as exc:
+        logger.debug("Alert-state reminder lookup failed for job %s: %s", job.get("id"), exc, exc_info=True)
+        return False
+
+
+def _alert_state_recovery_notice(job: dict, final_response: str) -> str:
+    """One recovery line for the first healthy run after an alerted incident, even when the
+    healthy run's stdout is blank (the watchdog/delta case)."""
+    name = job.get("name") or job.get("id") or "cron job"
+    notice = f"✅ Cron job '{name}' recovered — healthy run."
+    body = str(final_response or "").strip()
+    if body and body != SILENT_MARKER and not _is_cron_silence_response(body):
+        return f"{notice}\n\n{body}"
+    return notice
+
+
 def _failure_streak_nudge(job: dict) -> str:
     """Review nudge when a recurring job keeps failing, else "". The failure message is delivered
     BEFORE mark_job_run records this run, hence stored ``failure_streak`` + 1. Threshold:
@@ -419,15 +471,20 @@ def _upsert_incident_for_failure(
         return False, None
 
 
-def _resolve_incidents_for_recovered_job(job: dict) -> None:
+def _resolve_incidents_for_recovered_job(job: dict, *, alert_state: bool = False) -> bool:
     """Best-effort: a successful run marks the job's open incidents ``resolved`` (never touches an
-    operator ``closed`` ack). Store errors log at debug; delivery is unaffected."""
+    operator ``closed`` ack). Returns True when alert_state mode had an alert to recover from
+    (an ``alerted`` failure incident existed before resolution), so the caller emits one recovery
+    line. Store errors log at debug; delivery is unaffected."""
     try:
-        from cron.incidents import close_incidents_for_recovered_job
+        from cron.incidents import close_incidents_for_recovered_job, has_alerted_incident
 
+        had_alert = bool(alert_state and has_alerted_incident(job["id"]))
         close_incidents_for_recovered_job(job["id"])
+        return had_alert
     except Exception as exc:
         logger.debug("Incident store unavailable for job %s (delivery unaffected): %s", job["id"], exc)
+        return False
 
 
 def _mark_incident_alerted(incident_id: Optional[str]) -> None:
@@ -3012,7 +3069,8 @@ def _compose_run_delivery(
         deliver_content = blocked_config_notice(job.get("name") or job["id"], _pf_text)
     elif success:
         deliver_content = final_response
-        _resolve_incidents_for_recovered_job(job)
+        if _resolve_incidents_for_recovered_job(job, alert_state=_alert_state_enabled(job)):
+            deliver_content = _alert_state_recovery_notice(job, final_response)
     else:
         # Record the job+error signature once; withhold the per-run ping while the operator
         # already acked it (closed) or was already told (alerted, inside the reminder cooldown).
@@ -3020,6 +3078,12 @@ def _compose_run_delivery(
         incident_acked, failure_incident_id = _upsert_incident_for_failure(
             job, error or "", output_file=output_file
         )
+        # Alert-state policy: a transient failure below N consecutive failures stays quiet
+        # without marking the incident alerted, so the Nth failure still gets its one alert.
+        if (not incident_acked and _alert_state_enabled(job)
+                and (_alert_state_below_threshold(job)
+                     or _alert_state_reminder_withheld(job))):
+            incident_acked = True
         if incident_acked:
             deliver_content = ""
         elif agent_declared:
@@ -3237,6 +3301,10 @@ def _deliver_crash_failure(
     incident_acked, failure_incident_id = _upsert_incident_for_failure(job, err_text)
     if incident_acked:
         return None, "suppressed_acked"
+    if _alert_state_enabled(job) and (
+        _alert_state_below_threshold(job) or _alert_state_reminder_withheld(job)
+    ):
+        return None, "suppressed"
     delivery_error = None
     try:
         delivery_error = _deliver_result(
