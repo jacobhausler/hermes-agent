@@ -1192,6 +1192,45 @@ Key tables in `state.db`:
 - **messages** — full message history (role, content, tool_calls, tool_name, token_count)
 - **messages_fts** — FTS5 virtual table for full-text search across message content
 
+### Message-search index off-switch (`sessions.fts_enabled`)
+
+Beside the canonical `messages` table, `state.db` carries two derived FTS5 indexes:
+`messages_fts` (word search) and `messages_fts_trigram` (CJK and substring search). They are
+large on a long-lived seat and are recreated by every writer open. Setting `sessions.fts_enabled`
+to `false` in `config.yaml` is the durable off-switch:
+
+```yaml
+sessions:
+  fts_enabled: false   # default true — the next writer open drops the derived FTS indexes
+```
+
+- The next writer open (gateway, CLI, cron — any process that opens `state.db` for writing)
+  drops both FTS tables, their source views and all six sync triggers. No trigger is left behind,
+  so canonical message appends keep working, and no later open recreates the indexes while the
+  switch is `false`. A process that already has the store open keeps its current flags until it
+  reopens.
+- Message search keeps working: `session_search` and `GET /api/sessions/search` (the desktop
+  session-search box) fall back to a `LIKE` scan over canonical rows. On a large `state.db` that
+  scan is far slower than the index (cold scans of a multi-GB store run into minutes).
+- Setting `sessions.fts_enabled` back to `true` rebuilds both indexes from canonical messages on
+  the next writer open; nothing is lost while they are off.
+
+**Reclaim window (runbook).** Dropping the indexes only returns their pages to SQLite's freelist;
+`state.db` does not shrink until a `VACUUM` runs. Turn the switch off, let one writer open the
+store (or open it once with `hermes`), then, with every Hermes process holding that profile
+stopped, reclaim the file and record the before/after bytes:
+
+```bash
+ls -l ~/.hermes/state.db                                        # before
+sqlite3 ~/.hermes/state.db "select count(*) from sqlite_master where name like 'messages_fts%'"   # expect 0
+sqlite3 ~/.hermes/state.db "VACUUM"
+ls -l ~/.hermes/state.db                                        # after
+```
+
+Run the drop and the `VACUUM` inside a quiet, IO-idle window for that seat (its scheduled
+maintenance or archive window) rather than while the gateway is serving traffic — the `VACUUM`
+rewrites the whole file and blocks writers while it runs.
+
 ## Session Expiry and Cleanup
 
 ### Automatic Cleanup

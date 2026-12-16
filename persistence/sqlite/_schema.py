@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 from hermes_startup_watchdog import report_startup_progress
+from sqlite_support import fts_index_enabled
 from utils import safe_json_loads
 from persistence.sqlite._state.common import (
     TITLE_SOURCE_DERIVED as _TITLE_SOURCE_DERIVED, TITLE_SOURCE_LLM as _TITLE_SOURCE_LLM,
@@ -651,7 +652,10 @@ def _defer_stale_fts_for_holders(holder: StoreHolder, cursor: sqlite3.Cursor, fo
 def _recover_stale_fts(holder: StoreHolder, cursor: sqlite3.Cursor, *, legacy: bool, timeout_seconds=None) -> bool:
     """Atomically rebuild stale base/trigram indexes and resume syncing. *timeout_seconds*
     bounds the admission wait (None = full startup budget, ``0`` = non-blocking retry).
-    Fails closed: holders or a lost admission race leave the breadcrumb set."""
+    Fails closed: holders or a lost admission race leave the breadcrumb set. The
+    ``sessions.fts_enabled: false`` off-switch refuses every rebuild path."""
+    if not fts_index_enabled():
+        return False
     foreign_holders = holder._foreign_state_db_holders()
     if foreign_holders and _defer_stale_fts_for_holders(holder, cursor, foreign_holders):
         return False
@@ -677,7 +681,8 @@ def retry_deferred_fts_recovery(holder: StoreHolder) -> bool:
     and tried again later, no new thread — the caller is an existing periodic tick (gateway
     housekeeping). See #100108, #97940.
     """
-    if not holder._fts_stale:
+    if not holder._fts_stale or not fts_index_enabled():
+        # The off-switch detaches this holder deliberately; never rebuild behind it.
         return False
     if holder._quarantine_reason() is not None:
         # Quarantined: never run FTS DDL/DML against a damaged image or a stale/replaced generation
@@ -1405,11 +1410,45 @@ def _ensure_unique_title_index(holder: StoreHolder, cursor: sqlite3.Cursor) -> N
         pass  # Index already exists
 
 
+def _drop_fts_family_for_off_switch(holder: StoreHolder, cursor: sqlite3.Cursor) -> None:
+    """``sessions.fts_enabled: false`` teardown: remove every derived FTS object (sync triggers
+    first, so no trigger can fire mid-drop) and leave no shadow or view behind. A read probe keeps
+    a settled off seat free of the write lock. The index rebuilds from canonical messages on the
+    next open once the switch is turned back on."""
+    if cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE name LIKE 'messages_fts%' LIMIT 1"
+    ).fetchone() is None:
+        return
+    _drop_all_fts_triggers(holder, cursor)
+    cursor.execute("DROP VIEW IF EXISTS messages_fts_src")
+    cursor.execute("DROP VIEW IF EXISTS messages_fts_trigram_src")
+    for table in ("messages_fts", "messages_fts_trigram"):
+        cursor.execute(f"DROP TABLE IF EXISTS {table}")
+    # Orphaned shadow tables (a `.recover`-restored image) and any leftover index/view survive
+    # the vtable drops; sweep by the acceptance name shape so the family is provably gone.
+    for kind, name in cursor.execute(
+        "SELECT type, name FROM sqlite_master WHERE name LIKE 'messages_fts%'"
+    ).fetchall():
+        if kind.upper() in ("TABLE", "VIEW", "INDEX", "TRIGGER"):
+            cursor.execute(f'DROP {kind.upper()} IF EXISTS "{name}"')
+    logger.warning(
+        "%s carries sessions.fts_enabled: false — dropped the derived FTS indexes; "
+        "message search answers by LIKE until the switch is turned back on.", holder.db_path,
+    )
+
+
 def _init_fts(holder: StoreHolder, cursor: sqlite3.Cursor) -> None:
     """Create/repair the FTS objects on an FTS5-capable runtime. The DDL runs even when the
     vtable exists so CREATE TRIGGER IF NOT EXISTS repairs trigger-only degradation.
     OPT-IN v23 boundary: a legacy v22 inline install keeps its inline schema + triggers
-    (the v23 DDL would create the trigram source VIEW and leave a mixed state)."""
+    (the v23 DDL would create the trigram source VIEW and leave a mixed state).
+    ``sessions.fts_enabled: false`` is the durable off-switch: drop the family instead of
+    creating it and detach this holder (in-process only, no persistent stale breadcrumb) so
+    search takes the LIKE path."""
+    if not fts_index_enabled():
+        _drop_fts_family_for_off_switch(holder, cursor)
+        _mark_fts_detached(holder)
+        return
     legacy_fts = _db_has_legacy_inline_fts(cursor)
     # A `.recover`-restored image keeps the shadow tables but not the vtable rows; the DDL
     # below would fail on the first shadow. Drop only orphaned families, then rebuild the
