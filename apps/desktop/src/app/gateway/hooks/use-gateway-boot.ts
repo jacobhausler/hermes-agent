@@ -25,6 +25,7 @@ import {
 import { resolveDesktopGatewayWsUrl } from '@/lib/gateway-ws-url'
 import { hostHas } from '@/lib/host-capabilities'
 import { browserLaunchProfile } from '@/lib/platform'
+import { isSupersededBackendAttempt } from '@/lib/superseded-backend-attempt'
 import { BACKEND_BOOT_WAIT_TIMEOUT_MS, RECONNECT_ATTEMPT_TIMEOUT_MS, withTimeout } from '@/lib/with-timeout'
 import {
   $desktopBoot,
@@ -981,7 +982,9 @@ export function useGatewayBoot({
         const mayPublishFailure =
           !cancelled && (switchToken === null ? !$gatewaySwitching.get() : isCurrentGatewaySwitch(switchToken))
 
-        if (mayPublishFailure) {
+        // A superseded attempt lost to a newer connection attempt (e.g. an
+        // intentional backend recycle) that owns the outcome; never a boot failure.
+        if (mayPublishFailure && !isSupersededBackendAttempt(err)) {
           const message = err instanceof Error ? err.message : String(err)
           bootFailed = true
           failDesktopBoot(message)
@@ -1689,7 +1692,7 @@ export function useGatewayBoot({
         // launch is the common path, so it must warn too, not only softSwitch.
         void warnIfTerminalBackendUnavailable()
       } catch (err) {
-        if (!cancelled) {
+        if (!cancelled && !isSupersededBackendAttempt(err)) {
           const message = err instanceof Error ? err.message : String(err)
 
           // Main's classification (#82679) still decides every failure it can

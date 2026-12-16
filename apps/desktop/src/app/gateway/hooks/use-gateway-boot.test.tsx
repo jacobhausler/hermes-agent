@@ -2863,3 +2863,48 @@ describe('window-state IPC before the first connection publishes (#108641)', () 
     expect($connection.get()?.windowButtonPosition).toBeNull()
   })
 })
+
+describe('superseded backend attempt', () => {
+  const superseded = () =>
+    new Error(
+      "Error invoking remote method 'hermes:connection': Error: Hermes backend start was superseded by a newer connection attempt."
+    )
+
+  it('does not surface a superseded cold-boot attempt as a failure', async () => {
+    const desktop = fakeDesktop()
+    desktop.getConnection = vi.fn(async () => {
+      throw superseded()
+    })
+    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
+
+    render(<Harness />)
+    await flushAsync()
+
+    expect(notifyError).not.toHaveBeenCalled()
+    expect($desktopBoot.get().error).toBeNull()
+  })
+
+  it('does not surface a superseded soft-switch attempt as a failure', async () => {
+    const desktop = fakeDesktop()
+    const originalGetConnection = desktop.getConnection
+    let callCount = 0
+
+    desktop.getConnection = vi.fn((profile?: null | string) => {
+      callCount += 1
+
+      return callCount === 1 ? originalGetConnection(profile) : Promise.reject(superseded())
+    })
+    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
+
+    render(<Harness />)
+    await flushAsync()
+    expect($gatewayState.get()).toBe('open')
+
+    act(() => connectionApplied?.())
+    await flushAsync()
+
+    expect(notifyError).not.toHaveBeenCalled()
+    expect($desktopBoot.get().error).toBeNull()
+    expect($gatewaySwitching.get()).toBe(false)
+  })
+})
