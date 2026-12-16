@@ -134,6 +134,16 @@ async def get_health():
             "auth_required": bool(getattr(app.state, "auth_required", False))}
 
 
+@router.api_route("/api/heartbeat", methods=["GET", "POST"])
+async def heartbeat():
+    """Unauthenticated liveness heartbeat (``PUBLIC_API_PATHS``).
+
+    GET-or-POST parity serves machine probes on the tailnet without dashboard creds; the
+    owner ruling accepted the homelab forgery risk. Static envelope only — no host detail.
+    """
+    return {"ok": True}
+
+
 @router.get("/api/host/identity")
 async def get_host_identity(request: Request):
     """Prove to an attaching `hermes serve`/`dashboard` WHO owns this port.
