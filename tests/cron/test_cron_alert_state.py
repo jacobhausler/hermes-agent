@@ -46,7 +46,7 @@ def _job(**overrides):
 
 def _failure(job, error="HTTP 502 from upstream"):
     """One failing tick: compose the notice, then settle the delivery like the scheduler does."""
-    content, _blocked, _silent, acked, incident_id = sched._compose_run_delivery(
+    content, _blocked, _silent, _acked, incident_id = sched._compose_run_delivery(
         job, success=False, error=error, final_response="alert body", output_file=None,
     )
     if content.strip():
