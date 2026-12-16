@@ -346,10 +346,16 @@ class SessionAuthority:
         rows.update(masked)
         return sorted(rows.values(), key=lambda row: row['seq'])
 
-    def _handle(self, ref):
+    def _session_row(self, ref):
+        """The session's stored row; ``not_found`` once it is gone (a delete committed after
+        ``authorize`` passed lands before the live entry's retirement runs)."""
         row = authority_persistence(self).sessions.get(ref.session_id)
-        if row is None:  # deleted after ``authorize``: the commit lands before the retirement runs
+        if row is None:
             raise AuthorityRefusal('not_found')
+        return row
+
+    def _handle(self, ref):
+        row = self._session_row(ref)
         pending = self._pending_rows(ref)
         state = 'unknown' if any(r['status'] == 'unknown' for r in pending) else (
             'running' if any(r['status'] == 'started' for r in pending) else 'idle')
@@ -358,6 +364,14 @@ class SessionAuthority:
     async def resolve(self, actor, ref):
         self.authorize(actor, ref, 'session:read')
         return self._handle(ref)
+
+    def authorize_read(self, actor, ref):
+        """``session:read`` authorization and the session's existence, for a read that never uses
+        the handle's ``execution_state`` (``session.stats``): ``resolve`` without the
+        pending-admission enumeration, which reads the admission queue and can wait on the
+        reader pool for a state the caller discards."""
+        self.authorize(actor, ref, 'session:read')
+        self._session_row(ref)
 
     def unless_deleted(self, ref, read):
         """``read()``; a refusal because *ref* was deleted after ``authorize`` passed is ``not_found``.

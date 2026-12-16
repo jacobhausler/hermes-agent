@@ -96,6 +96,71 @@ async def test_session_stats_returns_the_same_dict(tmp_path, monkeypatch):
         await connection.close()
 
 
+@pytest.mark.asyncio
+async def test_session_stats_never_waits_on_a_suspended_admission_read(tmp_path, monkeypatch):
+    """The v34 owner-loop stack: ``session.stats`` -> ``resolve`` -> ``_handle`` -> ``_pending_rows``
+    -> ``admissions.list``. stats discards the handle it was building, so a suspended admission read
+    (the saturated reader pool falling back onto the writer) must not be reached: stats still
+    answers and an unrelated owner-loop request is not stalled behind it."""
+    import asyncio
+    import threading
+    from gateway.session_controls import AuthorityConnection
+    from tests.gateway.test_surface_admission import _authority
+
+    async def answer(event):
+        return 'ok'
+    authority = await _authority(tmp_path, monkeypatch, answer)
+    authority.runner._cached_agent_for = lambda route: _agent()
+    connection = AuthorityConnection(authority, object(), {'user_id': 'owner'})
+    try:
+        await connection.dispatch({'id': 1, 'method': 'session.resume', 'params': {'session_id': 's'}})
+        entered, release = threading.Event(), threading.Event()
+
+        def suspended_list(*args, **kwargs):
+            entered.set()
+            release.wait(10)  # a read queued behind the saturated pool / another process's writer
+            return []
+        monkeypatch.setattr(authority.persistence.admissions, 'list', suspended_list)
+        try:
+            stats_task = asyncio.create_task(
+                connection.dispatch({'id': 2, 'method': 'session.stats', 'params': {'session_id': 's'}}))
+            ping_task = asyncio.create_task(connection.dispatch({'id': 3, 'method': 'ping', 'params': {}}))
+            reply = await asyncio.wait_for(stats_task, 2)
+            pong = await asyncio.wait_for(ping_task, 2)
+        finally:
+            release.set()
+        assert reply.get('result', {}).get('api_calls') == 2, reply
+        assert pong.get('result') == {'pong': True}, pong
+        assert not entered.is_set(), 'session.stats read the pending-admission queue'
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_session_stats_keeps_authorization_and_not_found(tmp_path, monkeypatch):
+    from gateway.session_controls import AuthorityConnection
+    from tests.gateway.test_surface_admission import _authority
+
+    async def answer(event):
+        return 'ok'
+    authority = await _authority(tmp_path, monkeypatch, answer)
+    authority.runner._cached_agent_for = lambda route: _agent()
+    reader = AuthorityConnection(authority, object(), {'user_id': 'owner'})
+    blind = AuthorityConnection(authority, object(), {'user_id': 'owner', 'capabilities': ['session:submit']})
+    try:
+        missing = await reader.dispatch({'id': 1, 'method': 'session.stats', 'params': {'session_id': 'absent'}})
+        assert missing['error']['message'] == 'not_found', missing
+        denied = await blind.dispatch({'id': 2, 'method': 'session.stats', 'params': {'session_id': 's'}})
+        assert denied['error']['message'] == 'permission_denied', denied
+        # A delete committed after authorize passed: the live entry lingers, the row is gone.
+        assert authority.persistence.sessions.delete('s', media_root=str(tmp_path)) == ('s',)
+        gone = await reader.dispatch({'id': 3, 'method': 'session.stats', 'params': {'session_id': 's'}})
+        assert gone['error']['message'] == 'not_found', gone
+    finally:
+        await reader.close()
+        await blind.close()
+
+
 def test_completion_carries_main_tui_usage_from_the_turn_end_stats():
     """``message.complete.usage`` on a local-viewer turn is main's TUI ``Usage`` (``_get_usage``):
     context used/max/percent, ◷ latency, t/s, compressions — what the status bar paints."""

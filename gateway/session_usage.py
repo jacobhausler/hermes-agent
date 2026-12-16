@@ -267,7 +267,7 @@ async def stats(connection, ref, params):
     from persistence.core.errors import AuthorityRefusal
     if set(params) - {"session_id", "profile"}:
         raise AuthorityRefusal("invalid_params")
-    await connection.authority.resolve(connection.actor, ref)
+    connection.authority.authorize_read(connection.actor, ref)
     agent = connection.authority.agent(ref)
     result = usage_stats(agent)
     result["compression_count"] = carried_compression_count(connection.authority.sessions.get(ref.session_id), agent)
