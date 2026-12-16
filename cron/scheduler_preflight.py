@@ -102,6 +102,15 @@ def _preflight_check_provider_key(job: dict, cfg: dict) -> Optional[str]:
 
     requested = job.get("provider") or cron_default_provider(cfg) or None
     model = job.get("model") or cron_env_setting("HERMES_MODEL") or ""
+    alias_base_url = alias_api_key = ""
+    if model:
+        try:
+            explicit = str(job.get("provider") or cron_default_provider(cfg) or "").strip()
+            model, alias_provider, alias_base_url, alias_api_key = _sched._resolve_cron_model_alias(
+                model, job, cfg, explicit_provider=explicit)
+            requested = job.get("provider") or cron_default_provider(cfg) or alias_provider or None
+        except Exception:
+            pass
 
     from hermes_cli.auth import AuthError, is_rate_limited_auth_error
     try:
@@ -109,6 +118,10 @@ def _preflight_check_provider_key(job: dict, cfg: dict) -> Optional[str]:
         kwargs = {"requested": requested, "target_model": model}
         if job.get("base_url"):
             kwargs["explicit_base_url"] = job.get("base_url")
+        elif alias_base_url:
+            kwargs["explicit_base_url"] = alias_base_url
+            if alias_api_key:
+                kwargs["explicit_api_key"] = alias_api_key
         resolve_runtime_provider(**kwargs)
     except AuthError as exc:
         if is_rate_limited_auth_error(exc):

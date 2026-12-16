@@ -311,9 +311,31 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     # gate on job MODE before classifying, or a script's own wording ("429", "timed out") would
     # blame the wrong subsystem.
     if not job.get("no_agent"):
+        reason = classify_cron_failure_reason(text)
+        model_pin = str(job.get("model") or "").strip()
+        valid_model_names = None
+        from cron.scheduler_failure_copy import configured_model_names, http_status_code_in_text
+        # A bare provider 404 whose body only says ``model: <name>`` does not carry one of the
+        # classifier's model-not-found phrases; for a cron pin it is still an unresolved pin.
+        if (
+            reason == "model_not_found"
+            or (http_status_code_in_text(text) == 404 and ("model" in lower or model_pin))
+        ):
+            reason = "model_not_found"
+            try:
+                cfg = load_config() or {}
+            except Exception:
+                cfg = {}
+            if not model_pin and isinstance(cfg, dict):
+                cron_cfg = cfg.get("cron")
+                if isinstance(cron_cfg, dict):
+                    model_pin = str(cron_cfg.get("model") or "").strip()
+            if model_pin:
+                valid_model_names = configured_model_names(cfg if isinstance(cfg, dict) else None)
         notice = provider_failure_notice(
-            job_name, job_id, classify_cron_failure_reason(text),
-            backup_provider_phrase=_fallback_chain_phrase(job), provider=job.get("provider"))
+            job_name, job_id, reason,
+            backup_provider_phrase=_fallback_chain_phrase(job), provider=job.get("provider"),
+            model_pin=model_pin or None, valid_model_names=valid_model_names)
         if notice is not None:
             return notice
 
@@ -1578,12 +1600,67 @@ class _CronJobConfig:
     model: str
     model_cfg: Any
     cron_default_provider: str
+    alias_provider: str = ""
+    alias_base_url: str = ""
+    alias_api_key: str = ""
+
+
+def _resolve_cron_model_alias(
+    model: str, job: dict, cfg: dict | None = None, *, explicit_provider: str = "",
+) -> tuple[str, str, str, str]:
+    """Resolve the winning cron model through the same startup resolver sessions use.
+
+    A cron pin (``--model claude-opus``) or ``cron.model``/``model.default`` may name a seat
+    alias from ``model.aliases`` / ``model_aliases:``. Ordinary sessions resolve that alias in
+    ``resolve_startup_model_route`` before hitting a provider; cron used to skip it, so the alias
+    reached the provider as a literal id and 404'd. Returns
+    ``(model, alias_provider, alias_base_url, alias_api_key)``. An explicit job/fleet provider
+    wins over the alias's own provider label, matching session startup precedence.
+    """
+    raw = (model or "").strip()
+    if not raw:
+        return model, "", "", ""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    model_section = cfg.get("model")
+    model_cfg: dict = model_section if isinstance(model_section, dict) else {}
+    current_provider = (
+        explicit_provider
+        or str(model_cfg.get("provider") or "").strip()
+    )
+    try:
+        from hermes_cli.model_switch import resolve_startup_model_route
+
+        route = resolve_startup_model_route(
+            raw,
+            explicit_provider=explicit_provider,
+            current_provider=current_provider,
+            user_providers=cfg.get("providers"),
+            custom_providers=cfg.get("custom_providers"),
+            alias_config=cfg,
+        )
+    except Exception:
+        logger.debug("Cron model alias resolution skipped for %r", raw, exc_info=True)
+        return raw, "", "", ""
+    if route is None:
+        return raw, "", "", ""
+    resolved_model = (route.model or raw).strip() or raw
+    alias_provider = "" if explicit_provider else (route.provider or "").strip()
+    alias_base_url = (route.base_url or "").strip()
+    alias_api_key = (route.api_key or "").strip()
+    if resolved_model != raw or alias_provider or alias_base_url:
+        logger.info(
+            "Cron model %r resolved through the seat alias table to %r (provider=%r)",
+            raw, resolved_model, alias_provider or explicit_provider or "(explicit/config)",
+        )
+    return resolved_model, alias_provider, alias_base_url, alias_api_key
 
 
 def _load_cron_job_config(job: dict, job_id: str, job_name: str) -> _CronJobConfig:
     """Load config.yaml and resolve the run's model: per-job pin > cron.model (fleet default) >
-    the main agent model (config ``model:``, then HERMES_MODEL) > the claimed welcome trial's. Re-read
-    every tick (no cache) so ``hermes cron edit --model`` and ``hermes model`` both apply next tick."""
+    the main agent model (config ``model:``, then HERMES_MODEL) > the claimed welcome trial's.
+    Whatever name wins then resolves through the seat alias table (``model.aliases`` /
+    ``model_aliases:``) like a session default. Re-read every tick (no cache) so
+    ``hermes cron edit --model`` and ``hermes model`` both apply next tick."""
     from hermes_cli.anon_auth import trial_model
     model = job.get("model") or cron_env_setting("HERMES_MODEL") or ""
     _cron_default_provider = ""
@@ -1626,12 +1703,20 @@ def _load_cron_job_config(job: dict, job_id: str, job_name: str) -> _CronJobConf
             "default with `hermes model <name>`."
         )
 
+    # The winning name (pin, cron.model or config default) resolves through the seat alias table
+    # like a session default; a literal model id passes through untouched.
+    explicit_provider = str(job.get("provider") or _cron_default_provider or "").strip()
+    model, alias_provider, alias_base_url, alias_api_key = _resolve_cron_model_alias(
+        model, job, _cfg, explicit_provider=explicit_provider)
+
     with contextlib.suppress(Exception):
         from hermes_constants import apply_ipv4_preference
         _net_cfg = _cfg.get("network", {})
         if isinstance(_net_cfg, dict) and _net_cfg.get("force_ipv4"):
             apply_ipv4_preference(force=True)
-    return _CronJobConfig(_cfg, model, _model_cfg, _cron_default_provider)
+    return _CronJobConfig(
+        _cfg, model, _model_cfg, _cron_default_provider,
+        alias_provider, alias_base_url, alias_api_key)
 
 
 def _load_prefill_messages(cfg: dict, job_id: str) -> Optional[list]:
@@ -1727,7 +1812,8 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
     from hermes_cli.auth import AuthError
 
     model = jc.model
-    requested = job.get("provider") or jc.cron_default_provider or None
+    # Provider precedence: per-job pin > cron.model_provider > alias label > persisted config.
+    requested = job.get("provider") or jc.cron_default_provider or jc.alias_provider or None
     try:
         # Do NOT pass HERMES_INFERENCE_PROVIDER as `requested`: it would override persisted config
         # and resurrect stale providers for unpinned jobs.
@@ -1738,6 +1824,12 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
         }
         if job.get("base_url"):
             runtime_kwargs["explicit_base_url"] = job.get("base_url")
+        elif jc.alias_base_url:
+            runtime_kwargs["explicit_base_url"] = jc.alias_base_url
+            if jc.alias_api_key:
+                runtime_kwargs["explicit_api_key"] = jc.alias_api_key
+        elif jc.alias_api_key:
+            runtime_kwargs["explicit_api_key"] = jc.alias_api_key
         return resolve_runtime_provider(**runtime_kwargs), model
     except Exception as resolve_exc:
         # Walk the fallback chain on AuthError AND transient network/DNS failures (e.g. during
