@@ -175,8 +175,8 @@ def test_post_compaction_turn_checkpoints_and_completes_real_tool_action(tmp_pat
     compressor.update_from_response.side_effect = lambda _usage: None
 
     with (
-        patch("tools.schemas.get_tool_definitions", return_value=_make_tool_defs("web_search", "write_file")),
-        patch("tools.schemas.check_toolset_requirements", return_value={}),
+        patch("model_tools.get_tool_definitions", return_value=_make_tool_defs("web_search", "write_file")),
+        patch("model_tools.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         agent = AIAgent(
@@ -233,7 +233,7 @@ def test_post_compaction_turn_checkpoints_and_completes_real_tool_action(tmp_pat
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),
-        patch("tools.calls.handle_function_call", _handle_tool),
+        patch("model_tools.handle_function_call", _handle_tool),
     ):
         result = agent.run_conversation("research then implement")
 
