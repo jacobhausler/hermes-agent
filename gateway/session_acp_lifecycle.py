@@ -67,7 +67,18 @@ async def reopen_if_reattached(authority, session_id, ended):
     return ended
 
 
-def end_idle_acp_sessions(authority):
-    """Gateway shutdown: every ACP session nobody is viewing, attached this run or not."""
+def end_idle_acp_sessions(authority, *, cancel=None):
+    """Gateway shutdown: every ACP session nobody is viewing, attached this run or not.
+
+    *cancel* is a ``threading.Event`` set when the shutdown lease expires: the pass stops
+    between sessions (and before its first store read) and leaves the rest for recovery.
+    """
+    if cancel is not None and cancel.is_set():
+        return 0
     ids = authority_persistence(authority).bindings.local_session_ids()
-    return sum(end_idle_acp_session(authority, sid) for sid in ids)
+    ended = 0
+    for sid in ids:
+        if cancel is not None and cancel.is_set():
+            break
+        ended += end_idle_acp_session(authority, sid)
+    return ended

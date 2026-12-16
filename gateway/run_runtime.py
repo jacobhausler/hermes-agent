@@ -320,6 +320,46 @@ TURN_SETTLE_SECONDS = 45.0
 # What a stop keeps of its watchdog leash for the phases after the settle (adapter teardown, executor
 # quiesce, SessionDB close, exit-state writes): the settle never spends it.
 STOP_TAIL_RESERVE_SECONDS = 10.0
+# Best-effort ACP shutdown bookkeeping gets at most this slice of what the settle lease has left,
+# off the event loop: a blocked store call must not hold shutdown past the watchdog (est-05sao).
+ACP_END_SECONDS = 5.0
+
+
+async def _run_bounded_shutdown_call(fn, timeout):
+    """Run blocking *fn* off-loop and wait at most *timeout* seconds; return ``(finished, result)``.
+
+    A daemon thread (not the loop's default executor) so a storage call that never returns is
+    abandoned rather than joined at interpreter exit; the caller's cancel event stops it between
+    work items if it later unblocks.
+    """
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def deliver(result, error):
+        if future.done():
+            return
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(result)
+
+    def run():
+        result = error = None
+        try:
+            result = fn()
+        except Exception as exc:
+            error = exc
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(deliver, result, error)
+        except RuntimeError:
+            pass
+
+    threading.Thread(target=run, name='gateway-shutdown-acp-end', daemon=True).start()
+    try:
+        return True, await asyncio.wait_for(future, timeout)
+    except asyncio.TimeoutError:
+        return False, None
 
 
 def managed_turn_count(runner):
@@ -836,14 +876,25 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
     # Work settled above. ACP has no per-session destroy,
     # so the stop is the end of every ACP session nobody is viewing (#118216).
     from gateway.session_acp_lifecycle import end_idle_acp_sessions
+    acp_cancel = threading.Event()
     for authority in _authorities(runner):
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            logger.warning('ACP sessions of %s not ended at shutdown: settle lease exhausted; left for recovery',
+                           getattr(authority, 'profile_id', '?'))
+            continue
+        timeout = min(remaining, ACP_END_SECONDS)
         try:
-            end_idle_acp_sessions(authority)
+            finished, _ = await _run_bounded_shutdown_call(
+                lambda a=authority: end_idle_acp_sessions(a, cancel=acp_cancel), timeout)
+            if not finished:
+                acp_cancel.set()
+                logger.warning('ACP sessions of %s not ended within %.2fs at shutdown; left for recovery',
+                               getattr(authority, 'profile_id', '?'), timeout)
         except Exception:
             # Best-effort bookkeeping: a store that cannot answer must not abort the stop sequence.
-            import logging
-            logging.getLogger(__name__).warning('ACP sessions of %s not ended at shutdown',
-                                                getattr(authority, 'profile_id', '?'), exc_info=True)
+            logger.warning('ACP sessions of %s not ended at shutdown',
+                           getattr(authority, 'profile_id', '?'), exc_info=True)
     from gateway.run_api import stop_gateway_api
     store = getattr(runner, 'session_ticket_store', None)
     if store is not None:
