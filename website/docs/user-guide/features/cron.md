@@ -711,12 +711,15 @@ Execution and delivery are tracked separately. When the agent run succeeds but
 the output never reaches the target (platform 5xx, rate limit, stale session,
 adapter returned no positive evidence of a send), the job records
 `last_status: delivery_failed` — never a plain `ok` — with the reason in
-`last_delivery_error`. `hermes cron list` shows it in yellow as
+`last_delivery_error` and mirrored into `last_error`. `hermes cron list` shows it in yellow as
 `delivery_failed: <reason>`, `hermes cron doctor` reports it as a delivery
 issue, and a manual `cronjob run` reports `success: false` with the delivery
 error. A delivery failure does not count toward the job's `failure_streak`
 (the agent did its job); the next fully successful run returns the status to
-`ok`.
+`ok`. Repeated delivery failures open one lane-keyed incident (type
+`delivery_failed`, visible in `hermes cron incidents`) and notify once through
+`failure_deliver` when configured, with one reminder per
+`cron.failure_repeat_alert_hours`; a later clean send resolves the incident.
 
 ### Bot Chat delivery (`bot-chat`)
 

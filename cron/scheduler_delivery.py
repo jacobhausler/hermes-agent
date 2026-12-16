@@ -808,7 +808,10 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                   else receipt.get("error") or receipt.get("reason") or "not completed")
         return f"{target} {status} (receipt {key}): {detail}"
     except Exception as exc:
-        return f"bot-chat delivery to profile '{profile_label}' unverified: {exc}"
+        # The class name rides even when the exception has no message: a bare
+        # ``unverified: `` after the colon left the job record with nothing to act on.
+        return (f"bot-chat delivery to profile '{profile_label}' unverified: "
+                f"{type(exc).__name__}: {exc or 'no details'}")
 
 
 def _normalize_deliver_value(deliver) -> str:

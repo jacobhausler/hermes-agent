@@ -126,21 +126,27 @@ async def requeue_pin(home, key):
     return await _mailbox_io(_requeue_pin, home, key)
 
 
-def _refuse_pin(home, key):
+def _refuse_pin(home, key, reason: str = ""):
     from tools.bot_failure_reasons import AGENT_BLOCKED
     with _locked(home) as root:
         path = root / f'{key}.json'
         current = _read(path)
         if current is not None and current.get('status') == 'ambiguous' and not current.get('admission_id'):
-            current.update(status='failed', refused=True, reply='', error='Bot Chat delivery was refused',
+            error = 'Bot Chat delivery was refused'
+            # Keep permission_denied generic (the pre-existing receipt contract), but name the
+            # delivery-conflict class (e.g. admission_conflict) so a refused cron leg is
+            # diagnosable from its receipt and last_error.
+            if reason and reason != 'permission_denied':
+                error += f' ({reason})'
+            current.update(status='failed', refused=True, reply='', error=error,
                            reason=AGENT_BLOCKED)
             _write(path, current)
 
 
-async def refuse_pin(home, key):
+async def refuse_pin(home, key, reason: str = ""):
     """Settle a pre-admission pin the FIFO definitely refused for good (nothing committed) as a
     terminal ``failed`` receipt, only while it is still that pin: never re-sent, nothing unknown."""
-    return await _mailbox_io(_refuse_pin, home, key)
+    return await _mailbox_io(_refuse_pin, home, key, reason)
 
 
 async def scan_receipts(home, pins=None):

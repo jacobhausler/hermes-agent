@@ -985,7 +985,7 @@ async def _admit(authority, actor, home, root, key, message, ref, live, entry, a
         else:
             # Refused for good with nothing committed: a terminal receipt, not an unknown pin.
             logging.getLogger(__name__).info('Bot Chat delivery %s refused (%s)', key, exc.reason)
-            await refuse_pin(home, key)
+            await refuse_pin(home, key, exc.reason)
         raise
     record.update(status='canonical', admission_id=receipt.admission_id)
     record.update(_result(authority, record))
