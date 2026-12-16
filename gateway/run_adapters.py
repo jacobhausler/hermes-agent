@@ -1332,9 +1332,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             with _profile_runtime_scope(profile_home, hydrate_secrets=False):
                 try:
                     adapter = await self._create_adapter_off_loop_deps(platform, platform_config)
-                except Exception:
-                    logger.error("[MULTIPLEX] Profile '%s': _create_adapter('%s') raised", profile_name,
-                                 platform.value, exc_info=True)
+                except Exception as exc:
+                    self._note_raised_secondary_platform(profile_name, platform, exc)
                     continue
                 # Classify in this profile's scope: plugin registration is per profile home.
                 heals = False if adapter else self._adapter_may_heal(platform, platform_config)

@@ -720,3 +720,42 @@ def _park_reconnects(monkeypatch, runner):
 
     monkeypatch.setattr(runner, "_run_secondary_profile_reconnect", waiting_reconnect)
     return parked
+
+
+@pytest.mark.asyncio
+async def test_raised_secondary_adapter_stamps_fatal_at_startup(monkeypatch):
+    runner = _secondary_recovery_runner()
+    _install_plugin_platform_context(monkeypatch, runner, _PluginPlatformRecoveryAdapter())
+    monkeypatch.setattr(runner, "_create_adapter",
+                        lambda platform, config: (_ for _ in ()).throw(RuntimeError("boom")))
+    writes = _record_status_writes(monkeypatch, runner)
+
+    await runner._start_one_profile_adapters("reviewer", Path("/profiles/reviewer"), {})
+
+    assert len(writes) == 1
+    key, kw = writes[0]
+    assert key == "reviewer:irc"
+    assert kw["platform_state"] == "fatal"
+    assert kw["error_code"] == "adapter_unavailable"
+    assert kw["needs_attention"] is True
+    assert "RuntimeError: boom" in kw["error_message"]
+    assert "does not retry" in kw["error_message"]
+
+
+@pytest.mark.asyncio
+async def test_raised_secondary_adapter_stamps_fatal_on_reconnect(monkeypatch):
+    runner = _secondary_recovery_runner()
+    _install_plugin_platform_context(monkeypatch, runner, _PluginPlatformRecoveryAdapter())
+    monkeypatch.setattr(runner, "_create_adapter",
+                        lambda platform, config: (_ for _ in ()).throw(ValueError("bad config")))
+    writes = _record_status_writes(monkeypatch, runner)
+
+    adapter, success = await runner._secondary_reconnect_attempt("reviewer", Platform("irc"), None)
+
+    assert (adapter, success) == (None, None)
+    assert len(writes) == 1
+    key, kw = writes[0]
+    assert key == "reviewer:irc"
+    assert kw["platform_state"] == "fatal"
+    assert kw["needs_attention"] is True
+    assert "ValueError: bad config" in kw["error_message"]
