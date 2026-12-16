@@ -35,10 +35,12 @@ import re
 import secrets
 import logging
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Generator, Optional
+from urllib.parse import urlsplit
 
 from agent.browser_page_backend import BrowserBackend, PageValue, is_page_value
 from agent.vault_store import normalize_origin
@@ -430,13 +432,70 @@ def _current_page_check(task_id: str) -> Optional[_CheckedPage]:
     return _CheckedPage(origin, session, page) if origin else None
 
 
-def _unreadable_page_refusal(task_id: str, no_page_error: str) -> dict[str, Any]:
+def _active_tab_diagnostic(task_id: str) -> Optional[str]:
+    """The active tab for an unreadable-origin refusal, named so a seat self-heals (navigate the tab
+    it is actually driving) instead of re-running a deterministic refusal: "navigate to the login
+    page" cannot say which page the tool is on. Only the origin appears — never the path, query or
+    userinfo, which can carry tokens and identifiers — or the scheme when the URL has no host. None
+    when the tab cannot answer the read at all, which leaves the refusal as it was."""
+    res = _eval_js(task_id, "window.location.href")
+    if not res.get("success"):
+        return None
+    href = str(res.get("result") or "").strip().strip('"').strip("'")
+    if not href:
+        return None
+    if href == "about:blank":
+        return "about:blank"
+    try:
+        return normalize_origin(href)
+    except Exception:
+        scheme = urlsplit(href).scheme.lower()
+        return f"a {scheme}: page" if scheme else "an unreadable URL"
+
+
+# Defense-in-depth against a seat retrying a deterministic refusal with identical arguments (measured
+# in the field: the same refused call back to back, stopped only by the loop warning). Every
+# origin-guard refusal records the (task, action, item, tab context) it issued on; a second identical
+# call whose page context has not moved returns a hard stop instead of the plain refusal again.
+# In-memory and bounded: a restart re-allows one retry, and an old entry evicts the oldest.
+_REFUSED_ORIGIN_GUARDS: OrderedDict[tuple[str, str, str, str], str] = OrderedDict()
+_MAX_REFUSED_ORIGIN_GUARDS = 128
+
+
+def _guard_refusal(task_id: str, action: str, handle: str, tab_context: str,
+                   refusal: dict[str, Any]) -> dict[str, Any]:
+    """Return an origin-guard refusal through the identical-retry breaker: the first occurrence records
+    and passes through; an identical repeat of a recorded refusal returns the hard stop instead."""
+    key = (task_id, action, handle, tab_context)
+    prior = _REFUSED_ORIGIN_GUARDS.get(key)
+    if prior is not None:
+        _REFUSED_ORIGIN_GUARDS.move_to_end(key)
+        return {"success": False, "error_type": "identical_retry",
+                "error": (f"Identical retry of this refused vault fill: {prior} Neither the call nor the "
+                          "active tab changed, so this call cannot return a different answer: move the "
+                          "tab to the site's login page (or fix the item's bound origins), then call once.")}
+    _REFUSED_ORIGIN_GUARDS[key] = str(refusal.get("error") or "")
+    while len(_REFUSED_ORIGIN_GUARDS) > _MAX_REFUSED_ORIGIN_GUARDS:
+        _REFUSED_ORIGIN_GUARDS.popitem(last=False)
+    return refusal
+
+
+def _disarm_guard(task_id: str, handle: str) -> None:
+    """A guard passing proves the seat acted on the refusal; forget this item's recorded refusals."""
+    for key in [k for k in _REFUSED_ORIGIN_GUARDS if k[0] == task_id and k[2] == handle]:
+        del _REFUSED_ORIGIN_GUARDS[key]
+
+
+def _unreadable_page_refusal(task_id: str, no_page_error: str, *, action: str,
+                             handle: str = "-") -> dict[str, Any]:
     """The refusal when no page origin could be read: why, when the browser itself is the cause.
 
     A browser the vault cannot reach (no CDP endpoint, e.g. a direct Browser Use Cloud session) or
     cannot read (Lightpanda, whose single page the supervisor never binds) would otherwise be told to
     open a login page that is already open. ``no_page_error`` is the text when the browser is fine, and
-    when no browser is open yet (no session record): then no page is open either."""
+    when no browser is open yet (no session record): then no page is open either. Otherwise the refusal
+    names the active tab (origin-only, ``_active_tab_diagnostic``) so the seat knows where it stands,
+    and both go through the identical-retry breaker under ``action``/``handle``."""
     if _page_backend(task_id) is None:
         # health: allow PLC0415 -- browser.session loads the config module; tool registration imports this file
         from browser.session import session_for_task
@@ -450,7 +509,12 @@ def _unreadable_page_refusal(task_id: str, no_page_error: str) -> dict[str, Any]
                     "error": ("browser_vault needs a browser it reaches over CDP, and this session's browser "
                               "exposes none (a direct Browser Use Cloud session, for example). Use the local "
                               "browser, `/browser connect`, or a browser provider with a CDP endpoint.")}
-    return {"success": False, "error": no_page_error}
+    refusal: dict[str, Any] = {"success": False, "error": no_page_error}
+    detail = _active_tab_diagnostic(task_id)
+    if detail:
+        refusal["error"] = f"{no_page_error} Active tab: {detail}."
+        refusal["active_tab"] = detail
+    return _guard_refusal(task_id, action, handle, detail or "unreadable", refusal)
 
 
 def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> _CheckedPage | dict[str, Any]:
@@ -462,19 +526,23 @@ def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> _CheckedPage
     inside the page immediately before the write (navigation between check and fill)."""
     allowed = saved_origins(meta)
     if not allowed:
-        return {"success": False, "error_type": "no_origin",
-                "error": f"Vault item {meta.id!r} has no bound origin; {meta.kind} items are filled only on "
-                         "the site they were saved for."}
+        return _guard_refusal(task_id, probe_kind, meta.id, "no-binding",
+                              {"success": False, "error_type": "no_origin",
+                               "error": f"Vault item {meta.id!r} has no bound origin; {meta.kind} items are filled only on "
+                                        "the site they were saved for."})
     # One call over every saved origin, so the tab browser_exec drives wins on whichever of them it is on.
     origins = allowed[0] if len(allowed) == 1 else tuple(allowed)
     page = _focus_bound_origin(task_id, origins, probe_kind) or _current_page_check(task_id)
     if page is None:
-        return _unreadable_page_refusal(task_id, "Could not determine the current page origin. Navigate to the login page first.")
+        return _unreadable_page_refusal(task_id, "Could not determine the current page origin. Navigate to the login page first.",
+                                        action=probe_kind, handle=meta.id)
     if page.origin not in allowed:
-        return {"success": False, "error_type": "origin_mismatch",
-                "error": (f"Refused: current page origin ({page.origin}) does not match the vault item's bound "
-                          f"origin(s) ({', '.join(allowed)}). Vault fills only run on the exact origin(s) the "
-                          "credential was saved for.")}
+        return _guard_refusal(task_id, probe_kind, meta.id, page.origin,
+                              {"success": False, "error_type": "origin_mismatch",
+                               "error": (f"Refused: current page origin ({page.origin}) does not match the vault item's bound "
+                                         f"origin(s) ({', '.join(allowed)}). Vault fills only run on the exact origin(s) the "
+                                         "credential was saved for.")})
+    _disarm_guard(task_id, meta.id)
     return page
 
 
@@ -584,7 +652,8 @@ def browser_vault_save_login(label: str = "", task_id: Optional[str] = None) -> 
     origin = _current_page_origin(effective_task_id)
     if not origin:
         return json.dumps(_unreadable_page_refusal(
-            effective_task_id, "Open the site's login page first; the login is saved for that page's origin."))
+            effective_task_id, "Open the site's login page first; the login is saved for that page's origin.",
+            action="save_login"))
     prompt = get_save_login_prompt_callback()
     if prompt is None or not can_prompt_here():
         return json.dumps({"success": False, "error_type": "prompt_unavailable",
@@ -666,7 +735,8 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
         _focus_bound_origin(effective_task_id, "", "otp")
         page = _current_page_check(effective_task_id)
         if page is None:
-            return json.dumps(_unreadable_page_refusal(effective_task_id, "No page with a code field is open."))
+            return json.dumps(_unreadable_page_refusal(effective_task_id, "No page with a code field is open.",
+                                                       action="enter_code"))
     with _pinned_page_session(effective_task_id, page) as unpinned:
         if unpinned is not None:
             return json.dumps(unpinned)
