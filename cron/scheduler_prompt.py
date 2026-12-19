@@ -453,10 +453,22 @@ def _block_and_pause_job(
     forever; ``paused_at``/``paused_reason`` give an auditable record."""
     from cron.jobs import pause_job
     logger.error("Job '%s': %s", job_id, reason)
+    paused = None
     try:
-        pause_job(job_id, f"Auto-paused by scheduler: {reason}")
+        paused = pause_job(job_id, f"Auto-paused by scheduler: {reason}")
     except Exception:
         logger.exception("Job '%s': failed to auto-pause unrunnable job", job_id)
+    if paused is not None:
+        from cron.auto_pause_events import emit_auto_pause_event
+
+        try:
+            emit_auto_pause_event(
+                job_id, job_name, reason,
+                paused_reason=paused.get("paused_reason"),
+                paused_at=paused.get("paused_at"), source="scheduler",
+            )
+        except Exception:
+            logger.exception("Job '%s': failed to emit auto-pause pulse", job_id)
 
     now_iso = _hermes_now().strftime("%Y-%m-%d %H:%M:%S")
     doc = (

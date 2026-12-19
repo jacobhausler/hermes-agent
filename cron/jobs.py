@@ -203,6 +203,11 @@ def use_cron_store(home: str | Path):
         _cron_store_override.reset(token)
 
 
+def get_cron_dir() -> Path:
+    """Return the cron store directory for the active cron store context."""
+    return _current_cron_store().cron_dir
+
+
 def get_cron_output_dir() -> Path:
     """Return the output directory for the active cron store context."""
     return _current_cron_store().output_dir
@@ -2951,6 +2956,16 @@ def _self_disable_half_paused(job: dict[str, Any], scan: _DueScan) -> None:
     if not rj.get("paused_reason"):
         rj["paused_reason"] = "auto-disabled: enabled+paused contradiction"
     scan.needs_save = True
+    from cron.auto_pause_events import emit_auto_pause_event
+
+    try:
+        emit_auto_pause_event(
+            jid, job.get("name") or rj.get("name") or jid, rj["paused_reason"],
+            paused_reason=rj["paused_reason"], paused_at=rj.get("paused_at"),
+            source="self_disable_half_paused",
+        )
+    except Exception:
+        logger.exception("Job '%s': failed to emit auto-pause pulse", jid)
 
 
 def _recover_missing_next_run(job: dict[str, Any], scan: _DueScan) -> Optional[str]:

@@ -635,6 +635,20 @@ reminder cooldown) → `resolved` (the job ran OK afterwards; re-opens on a
 repeat) or `closed` (acknowledged; terminal for that signature). Stored error
 text is secret-redacted and truncated before it is written.
 
+### Auto-paused jobs: one durable pulse per pause
+
+The scheduler pauses a job it cannot run (a `no_agent` job with no `script`, or
+a legacy job with nothing to run) and self-disables an enabled job that still
+carries pause markers. Each such transition used to be visible only on the
+job's own delivery target, so a silent target swallowed the notice. It now
+writes **one durable pulse file** per condition —
+`<HERMES_HOME>/cron/auto_pause_events/<key>.json` (key = `sha256(job id +
+reason)[:24]`) — carrying the job id, job name, refusal reason, and pause
+stamp. The file is the alert-once marker: re-observing the same condition
+cannot mint a second pulse, and a repeat pause after a resume emits again only
+once the consumer removed the pulse. A watchdog (or any external reader) can
+consume the directory and file exactly one open ticket per condition.
+
 ### Fleet health check: `hermes cron doctor`
 
 `hermes cron doctor` is a read-only health check over every active job. It prints grouped, per-job issues and exits `1` while any finding stands, including historical late or catch-up dispatches (`0` when no findings remain).
