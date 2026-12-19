@@ -12,6 +12,7 @@ secret-bearing evaluation). Secrets are dummy values in a temporary local vault.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import pytest
@@ -112,6 +113,16 @@ def _on_page(page: _FakePage):
     return patch.object(browser_vault_tool, "_ensure_supervisor", return_value=page)
 
 
+@pytest.fixture(autouse=True)
+def _clear_identical_retry_state():
+    """The identical-retry breaker records refusals across calls; every test starts from a cold board."""
+    from tools import browser_vault_tool
+
+    browser_vault_tool._REFUSED_ORIGIN_GUARDS.clear()
+    yield
+    browser_vault_tool._REFUSED_ORIGIN_GUARDS.clear()
+
+
 def _login(store, origin="https://bank.example", otp=True):
     secret = {"identifier_type": "username", "identifier": "tester", "password": _PASSWORD}
     if otp:
@@ -124,6 +135,105 @@ def _refused_before_resolution(out: dict, backend: _RecordingBackend, page: _Fak
     assert out["error_type"] == "origin_mismatch"
     assert backend.resolved == []
     assert page.writes == []
+
+
+class _NoMatchSupervisor(_FakePage):
+    """A supervisor whose every tab fails origin matching (a blank or scheme-only page): focus asks
+    never land, but the location read still answers with the tab's href."""
+
+    def focus_page(self, origin, accept=None) -> dict:
+        return {"ok": False, "error": "no matching page"}
+
+
+@contextmanager
+def _on_unreadable_page(page: _NoMatchSupervisor):
+    from tools import browser_vault_tool
+
+    with patch.object(browser_vault_tool, "_ensure_supervisor", return_value=page), \
+         patch("browser.session.session_for_task", return_value={}):
+        yield
+
+
+class TestActiveTabDiagnostic:
+    """An unreadable-origin refusal names the tab it looked at, origin-only, so the seat can self-heal
+    instead of re-running a deterministic refusal."""
+
+    def test_a_blank_tab_is_named_as_the_tab_it_is_on(self, vault):
+        from tools import browser_vault_tool
+
+        store, backend, _ = vault
+        meta = _login(store, otp=False)
+        page = _NoMatchSupervisor("about:blank", _LOGIN_CONTROLS)
+        with _on_unreadable_page(page):
+            out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
+        assert out["success"] is False and out.get("error_type") is None
+        assert "Active tab: about:blank." in out["error"] and out["active_tab"] == "about:blank"
+        assert backend.resolved == [] and page.writes == []
+
+    def test_a_hostless_url_names_the_scheme_and_never_its_path(self, vault):
+        """A file:// tab is named by scheme only: the path can carry the user's directories and a
+        query can carry a token, and neither belongs in a refusal an agent may echo."""
+        from tools import browser_vault_tool
+
+        store, backend, _ = vault
+        meta = _login(store, otp=False)
+        page = _NoMatchSupervisor("file:///home/alice/bank/statement%20final.pdf?token=abc123", _LOGIN_CONTROLS)
+        with _on_unreadable_page(page):
+            out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
+        assert out["success"] is False and "a file: page" in out["error"]
+        assert "/home/alice" not in out["error"] and "token=abc123" not in out["error"]
+        assert backend.resolved == []
+
+
+class TestIdenticalRetryBreaker:
+    """The same refused call, replayed against an unchanged tab, hard-stops after one repeat: the
+    refusal is deterministic, so the second answer is the same words and the loop needs an outside
+    stop. A moved tab (a self-heal) is a different call and is not blocked."""
+
+    def test_the_second_identical_fill_returns_the_hard_stop(self, vault):
+        from tools import browser_vault_tool
+
+        store, backend, _ = vault
+        meta = _login(store, otp=False)
+        page = _FakePage("https://elsewhere.example/login", _LOGIN_CONTROLS)
+        with _on_page(page):
+            first = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
+            second = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
+            third = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
+        assert first["error_type"] == "origin_mismatch"
+        assert second["error_type"] == "identical_retry" and third["error_type"] == "identical_retry"
+        assert "elsewhere.example" in second["error"]  # the hard stop carries the refusal it stops
+        assert backend.resolved == [] and page.writes == []
+
+    def test_a_retry_after_navigation_is_not_a_repeat(self, vault):
+        from tools import browser_vault_tool
+
+        store, backend, _ = vault
+        meta = _login(store, otp=False)
+        page = _FakePage("https://elsewhere.example/login", _LOGIN_CONTROLS)
+        with _on_page(page):
+            refused = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
+            page.href = "https://bank.example/login"  # the seat acted on the refusal
+            filled = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
+            page.href = "https://elsewhere.example/login"  # and the breaker is cold for a fresh refusal
+            again = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
+        assert refused["error_type"] == "origin_mismatch"
+        assert filled.get("error_type") not in ("origin_mismatch", "identical_retry") and len(page.writes) == 1
+        assert again["error_type"] == "origin_mismatch"
+        assert backend.resolved == ["password"]
+
+    def test_a_replay_of_the_empty_origin_refusal_hard_stops_too(self, vault):
+        from tools import browser_vault_tool
+
+        store, backend, _ = vault
+        meta = _login(store, otp=False)
+        page = _NoMatchSupervisor("about:blank", _LOGIN_CONTROLS)
+        with _on_unreadable_page(page):
+            first = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
+            second = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
+        assert first.get("error_type") is None and "about:blank" in first["error"]
+        assert second["error_type"] == "identical_retry"
+        assert backend.resolved == []
 
 
 class TestOneTimeCode:
