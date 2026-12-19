@@ -387,11 +387,11 @@ class SessionPersistenceMixin:
 
     def _ensure_loaded_locked(self) -> None:
         """Load the routing index (lock held). state.db ``gateway_routing`` is primary;
-        sessions.json is the legacy import for keys the DB lacks (persisted on the next _save).
+        sessions.json is the legacy import for keys the DB lacks (written to the DB at load).
 
         Read order (#9006 follow-up): the ``gateway_routing`` table in state.db is the primary source;
         sessions.json is the legacy import path for pre-migration installs (its entries are folded in for
-        keys the DB doesn't have, then persisted to the DB on the next _save).
+        keys the DB doesn't have, then persisted as single-entry upserts at load).
         """
         if self._loaded:
             self._reconcile_recovered_routing_locked()
@@ -399,7 +399,7 @@ class SessionPersistenceMixin:
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         db_load_succeeded = self._load_routing_rows_locked()
         db_had_entries = db_load_succeeded and bool(self._entries)
-        mirror_retired = self._import_legacy_sessions_json(db_had_entries)
+        imported_keys, mirror_retired = self._import_legacy_sessions_json(db_had_entries)
         self._loaded = True
         self._routing_db_loaded = db_load_succeeded
         # Heal before the fallback baseline: a heal after it reads as a caller edit, and recovery
@@ -419,6 +419,11 @@ class SessionPersistenceMixin:
                     logger.warning("gateway.session: could not strip retired routes from sessions.json", exc_info=True)
         # A hard crash skips graceful shutdown and leaves sessions.json pointing at ended sessions.
         self._prune_stale_sessions_locked()
+        if db_load_succeeded and imported_keys:
+            # The mirror may be frozen (gateway.write_sessions_json: false) while its rows are not in
+            # state.db: without this the same keys are re-imported on every start. Single-entry
+            # upserts only; a failed write leaves the mirror row as the fallback.
+            self._persist_imported_routes(imported_keys)
 
     def _heal_missing_origins(self, entries) -> None:
         for entry in entries:
@@ -445,18 +450,18 @@ class SessionPersistenceMixin:
             return None
         return source if self._generate_session_key(source) == entry.session_key else None
 
-    def _import_legacy_sessions_json(self, db_had_entries: bool) -> int:
-        """Legacy import: sessions.json fills only keys the DB lacks. Lock held. Returns how many
-        mirror entries it skipped as retired routes."""
+    def _import_legacy_sessions_json(self, db_had_entries: bool) -> tuple[list[str], int]:
+        """Legacy import: sessions.json fills only keys the DB lacks. Lock held. Returns the keys
+        it imported and how many mirror entries it skipped as retired routes."""
         from gateway.session import SessionEntry
         sessions_file = self.sessions_dir / "sessions.json"
+        imported: list[str] = []
         retired = 0
         if not sessions_file.exists():
-            return retired
+            return imported, retired
         try:
             with open(sessions_file, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
-            imported = 0
             for key, entry_data in data.items():
                 # "_"-prefixed keys are sentinels (e.g. "_README"), not entries.
                 if key.startswith("_") or key in self._entries:
@@ -473,16 +478,39 @@ class SessionPersistenceMixin:
                         retired += 1
                         continue
                     self._entries[key] = SessionEntry.from_dict(entry_data)
-                    imported += 1
+                    imported.append(key)
                 except (ValueError, KeyError, TypeError) as e:
                     logger.warning("Skipping invalid session entry %r: %s", key, e)
             if imported and db_had_entries:
                 logger.info(
                     "gateway.session: imported %d legacy sessions.json entr%s missing from "
-                    "state.db routing table", imported, "y" if imported == 1 else "ies")
+                    "state.db routing table", len(imported), "y" if len(imported) == 1 else "ies")
         except Exception as e:
             print(f"[gateway] Warning: Failed to load sessions: {e}")
-        return retired
+        return imported, retired
+
+    def _persist_imported_routes(self, keys: list[str]) -> None:
+        """Write legacy-imported routes to state.db as single-entry upserts so the next start reads
+        them from the primary table. Caller holds ``_lock``. A failed write leaves the mirror row as
+        the fallback and the next start imports it again; no whole-index fallback runs here."""
+        store = self._routing_persistence
+        if store is None or not keys:
+            return
+        rows = []
+        for key in keys:
+            entry = self._entries.get(key)
+            if entry is not None:  # pruned as stale before the persist
+                rows.append((key, json.dumps(entry.to_dict())))
+        if not rows:
+            return
+        scope = self._routing_scope()
+        with self._lazy("_save_lock", threading.Lock):
+            for key, entry_json in rows:
+                try:
+                    store.routing.upsert_routing_entry(key, entry_json, routing_scope=scope)
+                except Exception as exc:
+                    logger.warning("gateway.session: legacy route %r not saved to state.db: %s", key, exc)
+                    return
 
     def _prune_stale_sessions_locked(self) -> None:
         """Remove routing entries whose session has ended in state.db (startup, lock held). Stale ==
