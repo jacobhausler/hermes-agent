@@ -21,6 +21,7 @@ import threading
 import time
 from cron.env_settings import cron_env_setting
 from cron.jobs import _ensure_cron_dir
+from cron.script_symlink_allowlist import configured_roots, is_allowlisted_target
 from pathlib import Path
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
@@ -337,7 +338,9 @@ def _windows_cron_bootstrap_argv(
 def _resolve_script_path(script_path: str) -> tuple[Optional[Path], Optional[str]]:
     """Validate a job script path; ``(path, None)`` or ``(None, error)``. Scripts MUST resolve
     inside HERMES_HOME/scripts/ (relative, absolute and ``~`` paths are all validated — path
-    traversal / absolute-path injection); contract of lifecycle_guard._expand_candidate_path."""
+    traversal / absolute-path injection); contract of lifecycle_guard._expand_candidate_path.
+    The one exception is a symlink entry in scripts/ whose target directory is listed in
+    ``cron.script_symlink_allowlist`` (single-source trees, est-orcj9.283)."""
     scripts_dir = _sched._get_hermes_home() / "scripts"
     _ensure_cron_dir(scripts_dir)
     scripts_dir_resolved = scripts_dir.resolve()
@@ -357,16 +360,21 @@ def _resolve_script_path(script_path: str) -> tuple[Optional[Path], Optional[str
     except (ValueError, RuntimeError, OSError):
         # RuntimeError: unexpandable ``~`` (no resolvable HOME).
         return None, f"Blocked: script path is not a valid filesystem path: {script_path!r}"
-    path = raw.resolve() if raw.is_absolute() else (scripts_dir / raw).resolve()
+    named = raw if raw.is_absolute() else scripts_dir / raw
+    path = named.resolve()
 
     # Traversal / absolute-path / symlink escape guard — MUST stay inside HERMES_HOME/scripts/.
+    # A symlink entry under scripts/ may point at a curated single-source tree listed in
+    # cron.script_symlink_allowlist (est-orcj9.283); the entry itself must still live in scripts/.
     try:
         path.relative_to(scripts_dir_resolved)
     except ValueError:
-        return None, (
-            f"Blocked: script path resolves outside the scripts directory "
-            f"({scripts_dir_resolved}): {script_path!r}"
-        )
+        if not is_allowlisted_target(named, scripts_dir, configured_roots()):
+            return None, (
+                f"Blocked: script path resolves outside the scripts directory "
+                f"({scripts_dir_resolved}): {script_path!r} — to link a script into a curated "
+                f"tree, add its directory to cron.script_symlink_allowlist"
+            )
     if not path.exists():
         # Scripts resolve against THIS profile's scripts/ dir by design (profiles never share files),
         # which is the usual reason a copied job cannot find a script that exists elsewhere (#94821).
