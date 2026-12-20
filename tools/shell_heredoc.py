@@ -280,6 +280,15 @@ def _replace_ranges(command: str, ranges: list[tuple[int, int]], keep_newlines: 
     return "".join(parts) + command[previous:]
 
 
+def inert_heredoc_body_ranges(command: str, *, code_consumers: bool = True) -> tuple[tuple[int, int], ...]:
+    """``(start, end)`` spans (body line through terminator line) of heredoc bodies the outer shell
+    does not execute: every delimiter quoted, no list operator after the heredoc, and the owning
+    command an allowlisted inert consumer (``cat``; ``python``/``osascript`` with
+    *code_consumers*). Empty when any ``<<`` is unknown or unterminated, so nothing is skipped."""
+    consumer_re = _INERT_HEREDOC_CONSUMER_RE if code_consumers else _STRICT_INERT_HEREDOC_CONSUMER_RE
+    return tuple(_inert_heredoc_body_ranges(command, consumer_re))
+
+
 def strip_inert_heredoc_bodies(command: str, *, mask_code_consumers: bool = True) -> str:
     """Mask heredoc bodies that are provably inert data (see module docstring).
 

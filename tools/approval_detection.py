@@ -25,6 +25,7 @@ from tools.approval_fetch_exec import (
     _PIPE_WRAPPERS_RE,
     DownloadThenRunMatcher,
     heredoc_scan_sources,
+    written_heredoc_file_runs,
 )
 from tools.approval_grep_spans import _grep_safe_detection_variant, _quoted_grep_pattern_spans  # re-exported
 from tools.approval_hermes_store import _HERMES_HOME_BARE, _HERMES_STORE_FILE, _HERMES_STORE_PATH, _HERMES_STORE_ROOT
@@ -1611,15 +1612,44 @@ def _command_detection_variants(
                 yield variant
 
 
+def _heredoc_data_body_spans(command: str) -> list[tuple[int, int]]:
+    """Sorted, merged (start, end) spans of heredoc bodies the OUTER shell does not execute: every
+    delimiter quoted, no list operator after the heredoc, and an inert consumer (`cat`/`tee`, or a
+    code interpreter like `python3`/`osascript`). Text in such a body is not shell source — a `;` or
+    `(` joins nothing there and a quoted word (`'reboot'`) is not an executable — so the quote-aware
+    projections (marked command starts, deobfuscated command words) skip these spans. The raw
+    `_CMDPOS` floor still scans every body as main does, so a bare line-start verb stays caught."""
+    from tools.approval_wrappers import literal_heredoc_bodies
+    from tools.shell_heredoc import inert_heredoc_body_ranges
+    if "<<" not in command:
+        return []
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted({*inert_heredoc_body_ranges(command), *literal_heredoc_bodies(command)}):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def _single_command_detection_variants(
         command: str, eval_depth: int = 0, capped: list[str] | None = None, *, floors: bool = False):
-    from tools.approval_wrappers import literal_heredoc_bodies
     # Mask quoted newlines BEFORE normalization: normalization strips escapes (\" -> ") and ""
     # pairs, corrupting quote tracking (`echo "a\""` becomes an unterminated quote) so masking
     # afterwards could swallow a REAL unquoted newline separator. The raw command carries faithful quote state
     # once $'...' is rewritten as plain single quotes (`$'\''` otherwise desyncs every quote-aware scanner).
     command = expand_ansi_c_quotes(command)
-    normalized = _normalize_command_for_detection(_mask_quoted_newlines(command))
+    # A quoted heredoc body the outer shell only copies (`cat`/`tee`, `python3`, `osascript`) is not
+    # shell source: its `;`, `(` and quoted words are data, so the command-start markers and the
+    # deobfuscated command words below skip those spans. A file this same string writes and then
+    # runs is NOT skipped — that body is code. The raw `_CMDPOS` floor reads every body either way.
+    data_bodies_are_code = "<<" in command and written_heredoc_file_runs(command, _SHELL_NAMES_RE)
+
+    def data_body_spans(text: str) -> list[tuple[int, int]]:
+        return [] if data_bodies_are_code or "<<" not in text else _heredoc_data_body_spans(text)
+
+    masked_newlines = _mask_quoted_newlines(command)
+    normalized = _normalize_command_for_detection(masked_newlines)
     # Quote-aware grep parsing hides only structurally identified pattern operands; malformed or
     # ambiguous input stays byte-for-byte intact.
     grep_safe, _ = _grep_safe_detection_variant(normalized)
@@ -1646,7 +1676,8 @@ def _single_command_detection_variants(
             pending.append((win_variant, eval_depth))
         # Its command starts (`a; rd /s /q C:\`): marked on the RAW command (faithful quote state), then flattened.
         marked_win = _normalize_command_for_detection(
-            _mark_command_starts(_mask_quoted_newlines(command), marker=" \n").replace("\\", "/"))
+            _mark_command_starts(masked_newlines, marker=" \n",
+                                 skip=data_body_spans(masked_newlines)).replace("\\", "/"))
         if fresh(marked_win):
             yield marked_win
     # Program-bearing options are parsed in their owning command's context; surfacing only the payload lets the
@@ -1658,7 +1689,7 @@ def _single_command_detection_variants(
                 yield payload
                 # A payload may start with an option-looking program and then invoke a hardline command
                 # after a separator; mark its starts.
-                marked_payload = _mark_command_starts(payload)
+                marked_payload = _mark_command_starts(payload, skip=data_body_spans(payload))
                 if marked_payload != payload and fresh(marked_payload):
                     yield marked_payload
                 pending.append((payload, payload_depth))
@@ -1675,7 +1706,7 @@ def _single_command_detection_variants(
     # Subshell `(cmd)` / brace-group `{ cmd; }` openers put `cmd` at a real command position the flat `_CMDPOS`
     # patterns can't see (adding `(`/`{` there would match quoted prose like `--title "(reboot)"`). Insert a newline
     # at each start the QUOTE-AWARE tokenizer found instead; this covers every `_CMDPOS` rule in one place.
-    marked = _mark_command_starts(grep_safe)
+    marked = _mark_command_starts(grep_safe, skip=data_body_spans(grep_safe))
     if marked != grep_safe and fresh(marked):
         yield marked
     # Every variant above tracks quotes on NORMALIZED text, where `\"` has already become `"`. That
@@ -1683,7 +1714,8 @@ def _single_command_detection_variants(
     # quote, no start was marked, and the hardline floor let it through. Mark starts on the RAW
     # command (only quoted newlines masked), then normalize; the leading space keeps the marker
     # from being eaten as a `\<newline>` continuation when the preceding text ends in a backslash.
-    faithful = _normalize_command_for_detection(_mark_command_starts(_mask_quoted_newlines(command), marker=" \n"))
+    faithful = _normalize_command_for_detection(
+        _mark_command_starts(masked_newlines, marker=" \n", skip=data_body_spans(masked_newlines)))
     if fresh(faithful):
         yield faithful
     # An escaped separator is literal text inside its word (`git push -o ci\;skip -f`), but
@@ -1700,9 +1732,11 @@ def _single_command_detection_variants(
     # Spans arrive out of order (loop/conditional bodies after their keywords) and can nest (a
     # backtick word and the command inside it), so apply them sorted; spans overlapping an applied
     # one wait for the next round, one combined variant per nesting level.
+    body_spans = data_body_spans(normalized)
     pending = sorted(
         ((word_start, word_end, deobfuscated) for word_start, word_end, word in _iter_shell_command_word_spans(normalized)
-         if (deobfuscated := _deobfuscate_shell_word_for_detection(word)) and deobfuscated != word),
+         if (deobfuscated := _deobfuscate_shell_word_for_detection(word)) and deobfuscated != word
+         and not any(start <= word_start < end for start, end in body_spans)),
         key=lambda span: span[:2],
     )
     while pending:
@@ -1715,8 +1749,8 @@ def _single_command_detection_variants(
                 cursor = span[1]
         variant = _splice(normalized, applied)
         # A dequoted verb after a separator (`ls; "reboot"`) reaches _CMDPOS only once its start is marked; not inside
-        # a quoted-delimiter heredoc fed to a non-shell (that body is literal data).
-        yield from filter(fresh, (variant, _mark_command_starts(variant, skip=literal_heredoc_bodies(variant))))
+        # a quoted-delimiter heredoc the outer shell does not execute (that body is data, not shell source).
+        yield from filter(fresh, (variant, _mark_command_starts(variant, skip=data_body_spans(variant))))
         pending = carry
 
 

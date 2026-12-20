@@ -185,6 +185,21 @@ class DownloadThenRunMatcher:
 _CAT_WRITERS: dict[str, DownloadThenRunMatcher] = {}
 
 
+def _cat_writer_matcher(shell_names_re: str) -> DownloadThenRunMatcher:
+    matcher = _CAT_WRITERS.get(shell_names_re)
+    if matcher is None:
+        matcher = _CAT_WRITERS[shell_names_re] = DownloadThenRunMatcher(
+            shell_names_re, writer_re=re.compile(r"\bcat\b"))
+    return matcher
+
+
+def written_heredoc_file_runs(command: str, shell_names_re: str) -> bool:
+    """True when a `cat`-written heredoc body's file is run again later in the same command string
+    (`cat > job.sh <<'EOF'` ... `bash job.sh`): that body is code, not data."""
+    data_dropped = mask_heredoc_bodies_for_shell_scan(command, code_consumers=False)
+    return data_dropped != command and _cat_writer_matcher(shell_names_re).search(data_dropped) is not None
+
+
 def heredoc_scan_sources(command: str, shell_names_re: str, *, floors: bool = False) -> tuple[str, ...]:
     """Body-dropped copies, plus the raw command when a dropped `cat` body's file runs later in it
     (`cat > job.sh <<'EOF'` ... `bash job.sh`: the body is code, not data).
@@ -198,8 +213,6 @@ def heredoc_scan_sources(command: str, shell_names_re: str, *, floors: bool = Fa
     if floors:
         code_dropped = mask_heredoc_bodies_for_shell_scan(command, code_consumers=True)
         return tuple(dict.fromkeys((data_dropped, code_dropped, command)))
-    if shell_names_re not in _CAT_WRITERS:
-        _CAT_WRITERS[shell_names_re] = DownloadThenRunMatcher(shell_names_re, writer_re=re.compile(r"\bcat\b"))
-    runs_written = data_dropped != command and _CAT_WRITERS[shell_names_re].search(data_dropped)
+    runs_written = data_dropped != command and _cat_writer_matcher(shell_names_re).search(data_dropped)
     code_dropped = mask_heredoc_bodies_for_shell_scan(command, code_consumers=True)
     return tuple(dict.fromkeys((data_dropped, code_dropped, *((command,) if runs_written else ()))))
