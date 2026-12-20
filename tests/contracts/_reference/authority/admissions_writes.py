@@ -180,6 +180,21 @@ class AdmissionWritesMixin:
             state.require_epoch(staged.authority, epoch)
             return rows.release_hold(staged.authority, session_id)
 
+    def abandon_queued(self, *, epoch: int, admission_id: str) -> AdmissionRecord:
+        state = self._state()
+        with state.transaction() as staged:
+            authority = staged.authority
+            state.require_epoch(authority, epoch)
+            row = rows.admission(authority, admission_id)
+            if row["status"] == "unknown":
+                raise rows.unknown("admission", admission_id)
+            if row["status"] == "started" or row["outcome"] == STEERING:
+                raise rows.stale("admission", admission_id)
+            if row["status"] == "queued":
+                row.update(status="terminal", outcome="interrupted")
+                rows.bump_revision(authority, row["target_session_id"])
+            return rows.record(row)
+
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:
         state = self._state()
         with state.transaction() as staged:

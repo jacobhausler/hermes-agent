@@ -51,12 +51,13 @@ def test_settle_is_one_write_and_rolls_back(seeded):
 # ── cancel, steer, revert_steer ────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("verb", ["cancel", "steer", "revert_steer"])
+@pytest.mark.parametrize("verb", ["cancel", "abandon_queued", "steer", "revert_steer"])
 def test_lifecycle_writes_are_one_write_and_roll_back(seeded, verb):
     path, store, v = seeded(_running)
     generation = v["claimed"]["generation"]
     calls = {
         "cancel": lambda: store.admissions.cancel(epoch=EPOCH, admission_id=v["third"]["admission_id"]),
+        "abandon_queued": lambda: store.admissions.abandon_queued(epoch=EPOCH, admission_id=v["third"]["admission_id"]),
         "steer": lambda: store.admissions.steer(epoch=EPOCH, admission_id=v["third"]["admission_id"],
                                                 generation=generation),
         "revert_steer": lambda: store.admissions.revert_steer(epoch=EPOCH, admission_id=v["second"]["admission_id"],

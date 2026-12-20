@@ -1906,47 +1906,6 @@ class SessionAuthority:
                 await asyncio.wait_for(released.wait(), _MARKER_RELEASE_WAIT_S)
 
 
-def backfill_legacy_session_owners(store):
-    """Stamp this store's own profile onto pre-ownership NULL rows (#94724).
-
-    The owner is the only writer while it holds the profile, so the offline REST backfill is
-    refused for as long as it runs; doing it here is what migrates an upgraded install. Idempotent
-    and never overwrites an owner, so every start runs it. A store outside the profile tree has
-    no derivable owner and keeps NULL. *store* is the profile's storage interface handle.
-    """
-    import logging
-    from persistence_assembly import store_location
-    stamp = store.sessions.store_owner()
-    if not stamp:
-        return 0
-    try:
-        stamped = store.sessions.backfill_session_owners(stamp=stamp)
-    except Exception:
-        logging.getLogger(__name__).warning('Legacy session owner backfill failed for %s', store_location(store.scope),
-                                            exc_info=True)
-        return 0
-    if stamped:
-        logging.getLogger(__name__).info('Stamped %d legacy session row(s) with owner profile %r', stamped, stamp)
-    return stamped
-
-
-def backfill_compression_created_sources(store):
-    """List conversations compressed before write-time stamping under their surface again: a chain
-    root without a created_source takes its nearest stamped continuation's. Idempotent and never
-    overwrites a known value, so every start runs it, like the owner backfill above."""
-    import logging
-    from persistence_assembly import store_location
-    try:
-        stamped = store.lineage.stamp_legacy_compression_chains()
-    except Exception:
-        logging.getLogger(__name__).warning('Compression created_source repair failed for %s',
-                                            store_location(store.scope), exc_info=True)
-        return 0
-    if stamped:
-        logging.getLogger(__name__).info('Stamped created_source on %d compressed session row(s)', stamped)
-    return stamped
-
-
 async def initialize_session_authority(runner, *, profile_id, instance_id, persistence=None, register=True):
     """Call after exclusive profile ownership, before connecting adapters/API.
 
@@ -1970,6 +1929,11 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
     # Calls release_admission_media (file stat/delete), so keep it off the shared store pool.
     from gateway.session_unattended_unknown import settle_recovered_unattended
     await asyncio.to_thread(settle_recovered_unattended, persistence, epoch)
+    # A pending row on a session its lane route has moved past can never be admitted: settle it
+    # interrupted (the /discard outcome) before any FIFO runs, so no drain retries it forever.
+    from gateway.session_superseded import settle_superseded_admissions
+    await persistence.aio.call(settle_superseded_admissions, persistence, runner.session_store, epoch)
+    from gateway.session_boot_backfills import backfill_compression_created_sources, backfill_legacy_session_owners
     await persistence.aio.call(backfill_legacy_session_owners, persistence)
     await persistence.aio.call(backfill_compression_created_sources, persistence)
     from gateway.session_local_recovery import release_handed_off_receipts

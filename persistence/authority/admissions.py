@@ -382,6 +382,10 @@ class AdmissionRepository(Protocol):
         """Clear the session's queue hold (a person's Resume); epoch first. True when a hold was cleared."""
         ...
 
+    def abandon_queued(self, *, epoch: int, admission_id: str) -> AdmissionRecord:
+        """Settle a queued admission on a session its lane route has superseded: ``unknown`` refuses ``unknown_execution``; ``started`` or an in-flight steer refuses ``stale_generation``; a queued row goes terminal ``interrupted`` (the ``/discard`` outcome, never started or replayed) and the session revision bumps; a terminal row is returned unchanged."""
+        ...
+
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:
         """Hand a queued admission to its FIFO's running claim: an already committed transfer replays ``(row, False)``; a row not queued refuses ``admission_started``; no started claim at ``(epoch, generation)`` on its target refuses ``session_idle``; else the row is terminal ``steering`` bound to the claim, ``(row, True)``."""
         ...

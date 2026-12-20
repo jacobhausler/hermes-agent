@@ -613,6 +613,28 @@ def test_cancel_terminates_queued_replays_terminal_refuses_started_and_unknown(b
         store_a.admissions.cancel(epoch=rotated, admission_id=started.admission_id)
 
 
+def test_abandon_queued_terminates_queued_as_interrupted_replays_terminal_refuses_started(backend, scope_a):
+    store_a = backend.open(scope_a)
+    _require(backend)
+    epoch = _seed(backend, scope_a)
+    record = _admit(backend, scope_a, epoch)
+    abandoned = store_a.admissions.abandon_queued(epoch=epoch, admission_id=record.admission_id)
+    assert abandoned.status == AdmissionStatus.TERMINAL
+    assert abandoned.outcome == AdmissionOutcome.INTERRUPTED
+    # Idempotent on terminal.
+    assert store_a.admissions.abandon_queued(epoch=epoch, admission_id=record.admission_id) == abandoned
+    started = _admit(backend, scope_a, epoch, request_id="req-2")
+    claimed = store_a.admissions.claim(epoch=epoch, session_id=SESSION)
+    assert claimed is not None
+    with pytest.raises(FenceStale) as refused:
+        store_a.admissions.abandon_queued(epoch=epoch, admission_id=started.admission_id)
+    assert refused.value.kind is StaleFenceKind.STALE_GENERATION
+    rotated = _begin_epoch(backend, scope_a)
+    store_a.admissions.recover(epoch=rotated)
+    with pytest.raises(UnknownExecution):
+        store_a.admissions.abandon_queued(epoch=rotated, admission_id=started.admission_id)
+
+
 # ── recover / resolve_unknown ─────────────────────────────────────────────────
 
 

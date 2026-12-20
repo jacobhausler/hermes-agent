@@ -125,6 +125,10 @@ class SQLiteAdmissionRepository:
         with refused():
             return store.release_session_queue_hold(self._store.holder(), epoch=epoch, session_id=session_id)
 
+    def abandon_queued(self, *, epoch: int, admission_id: str) -> AdmissionRecord:
+        with refused():
+            return _record(store.abandon_queued_session_input(self._store.holder(), epoch=epoch, admission_id=admission_id))
+
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:
         with refused():
             row, created = store.steer_session_input(self._store.holder(), epoch=epoch, admission_id=admission_id,

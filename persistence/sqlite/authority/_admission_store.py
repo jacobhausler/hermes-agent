@@ -50,6 +50,7 @@ from ._runtime import (
 __all__ = [
     "_ANY_HEAD",
     "_canonical_chain",
+    "abandon_queued_session_input",
     "admit_session_input",
     "cancel_session_input",
     "claim_session_input",
@@ -421,6 +422,26 @@ def cancel_session_input(holder, *, epoch: int, admission_id: str) -> dict:
             raise AuthorityRefusal('stale_generation')
         if row['status'] == 'queued':
             conn.execute(_CANCEL_QUEUED, (admission_id,))
+        return _row(_admission(conn, admission_id))
+    return holder._execute_write(write)
+
+
+def abandon_queued_session_input(holder, *, epoch: int, admission_id: str) -> dict:
+    """A queued admission on a session whose lane route has moved on settles terminal ``interrupted``
+    (the ``/discard`` outcome): it never starts and is never replayed. A terminal row is returned
+    unchanged; ``unknown`` refuses ``unknown_execution``; ``started`` or a steering transfer refuses
+    ``stale_generation``."""
+    def write(conn):
+        _epoch(conn, epoch)
+        row = _admission(conn, admission_id)
+        if row['status'] == 'unknown':
+            raise AuthorityRefusal('unknown_execution')
+        if row['status'] == 'started' or row['outcome'] == STEERING:
+            raise AuthorityRefusal('stale_generation')
+        if row['status'] == 'queued':
+            conn.execute("UPDATE session_admissions SET status='terminal',outcome='interrupted' WHERE admission_id=?",
+                         (admission_id,))
+            conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)
 
