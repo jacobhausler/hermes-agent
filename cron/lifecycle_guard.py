@@ -29,8 +29,9 @@ class GatewayLifecycleBlocked(ValueError):
 
 # Shell-level command shapes that target the gateway lifecycle; each branch is anchored on a
 # concrete command identifier so it fires only on command-shaped strings, never prose.
-_GATEWAY_LIFECYCLE_PATTERN = re.compile(
-    r"(?i)"
+# Each branch below is a named group (A-D) so a refusal can name the branch that matched and the
+# offending token/line instead of one generic sentence (#113944 follow-up).
+_GATEWAY_LIFECYCLE_BRANCHES = {
     # Branch A: destructive `hermes gateway` ops. `start` is excluded: starting from inside a
     # gateway is benign and a job may legitimately start a sibling profile. The lookbehind keeps
     # `hermes` from being a path component or word tail (`/docs/hermes gateway restart-notes.md`)
@@ -39,7 +40,10 @@ _GATEWAY_LIFECYCLE_PATTERN = re.compile(
     # See #77173.
     # Windows spells the CLI with a launcher suffix (`hermes.exe`, npm-style `hermes.cmd`/`.ps1`);
     # same command, so the suffix is optional here.
-    r"(?:(?<![/\w.\-])hermes(?:\.(?:exe|cmd|bat|com|ps1))?\s+gateway\s+(?:restart|stop|uninstall)\b)"
+    "A": (
+        "`hermes gateway restart|stop|uninstall` on the running profile",
+        r"(?<![/\w.\-])hermes(?:\.(?:exe|cmd|bat|com|ps1))?\s+gateway\s+(?:restart|stop|uninstall)\b",
+    ),
     # Branch B: launchctl ops anchored on a hermes-gateway label so unrelated hermes services stay
     # unblocked. `submit`/`bootstrap` register a NEW keepalive job wrapping an arbitrary helper (a
     # laundered restart); neutral-label submissions are caught by
@@ -56,16 +60,28 @@ _GATEWAY_LIFECYCLE_PATTERN = re.compile(
     # makes an unload durable across boots. Omitting them left the bypassable approval layer
     # (tools/approval.py, skipped on force=True) as the only cover, while this hard block — documented as
     # "force=True cannot help here" — let them through (#80260).
-    r"|(?:launchctl\s+(?:kickstart|unload|load|stop|restart|submit|bootstrap|bootout|remove|disable)\b[^\n]*\bhermes[.\-]?gateway)"
+    "B": (
+        "`launchctl` verb on a `hermes-gateway` label",
+        r"launchctl\s+(?:kickstart|unload|load|stop|restart|submit|bootstrap|bootout|remove|disable)\b[^\n]*\bhermes[.\-]?gateway",
+    ),
     # Branch C: systemctl ops on a hermes-gateway unit.
-    r"|(?:systemctl\s+(?:-\S+\s+)*(?:restart|stop|start)\b[^\n]*\bhermes[.\-]?gateway)"
+    "C": (
+        "`systemctl` verb on a `hermes-gateway` unit",
+        r"systemctl\s+(?:-\S+\s+)*(?:restart|stop|start)\b[^\n]*\bhermes[.\-]?gateway",
+    ),
     # Branch D: pkill/kill of the gateway process, both token orders. Leading \b keeps "skill" from
     # matching as "kill".
     # `taskkill` / `Stop-Process` are the Windows spellings of the same operation; `\bp?kill\b`
     # cannot reach inside `taskkill`, so they are named outright. Service-control forms (`net stop`,
     # `sc stop`) presuppose a service install this guard has no evidence of and stay uncovered.
-    r"|(?:\b(?:p?kill|taskkill|stop-process)\b[^\n]*\bhermes\b[^\n]*\bgateway)"
-    r"|(?:\b(?:p?kill|taskkill|stop-process)\b[^\n]*\bgateway\b[^\n]*\bhermes)"
+    "D": (
+        "kill/pkill/taskkill/Stop-Process naming hermes and gateway",
+        r"\b(?:p?kill|taskkill|stop-process)\b[^\n]*\bhermes\b[^\n]*\bgateway"
+        r"|\b(?:p?kill|taskkill|stop-process)\b[^\n]*\bgateway\b[^\n]*\bhermes",
+    ),
+}
+_GATEWAY_LIFECYCLE_PATTERN = re.compile(
+    r"(?i)" + "|".join(f"(?P<{branch}>{body})" for branch, (_, body) in _GATEWAY_LIFECYCLE_BRANCHES.items())
 )
 
 # Branch E: process killers whose TARGET is the interpreter image hosting the gateway. A supervised
@@ -485,6 +501,110 @@ def first_gateway_lifecycle_match(text: str) -> Optional[str]:
     return None
 
 
+_LIFECYCLE_MATCH_SPAN_CHARS = 120
+
+
+def _clip_match_span(span: str) -> str:
+    span = " ".join(span.split())
+    if len(span) <= _LIFECYCLE_MATCH_SPAN_CHARS:
+        return span
+    return span[: _LIFECYCLE_MATCH_SPAN_CHARS - 1] + "\u2026"
+
+
+def _line_suffix(original: str, normalized: str, index: int) -> str:
+    """``line N, `` for a match at *index* of *normalized*; dropped when a backslash-newline
+    continuation collapsed a newline, because the index no longer maps 1:1 to the caller's text."""
+    if _SHELL_LINE_CONTINUATION.search(original) or index < 0:
+        return ""
+    return f"line {normalized.count(chr(10), 0, index) + 1}, "
+
+
+def _branch_match_description(
+    match: re.Match[str], original: str, normalized: str, source: str, *, needle: Optional[str] = None,
+) -> str:
+    branch = match.lastgroup or "?"
+    what = _GATEWAY_LIFECYCLE_BRANCHES[branch][0] if branch in _GATEWAY_LIFECYCLE_BRANCHES else "gateway lifecycle command"
+    index = normalized.find(needle) if needle is not None else match.start()
+    return (
+        f"{_line_suffix(original, normalized, index)}in {source}: branch {branch} ({what}) "
+        f"matched `{_clip_match_span(match.group(0))}`"
+    )
+
+
+def _host_interpreter_kill_segment(normalized: str) -> Optional[tuple[str, int]]:
+    """The first tokenized segment ``contains_host_interpreter_kill`` refuses, with its offset."""
+    kill_verb_present = bool(_KILL_VERB_RE.search(normalized))
+    for segment in _iter_command_segments(normalized):
+        joined = " ".join(segment)
+        stripped = _ARGV_LIST_PUNCTUATION.sub(" ", joined)
+        for tokens in ([segment, stripped.split()] if stripped != joined else [segment]):
+            if _segment_names_host_interpreter(tokens, _NAME_KILLERS) or (
+                kill_verb_present and _segment_names_host_interpreter(tokens, _NAME_ENUMERATORS)
+            ):
+                return joined, normalized.find(joined)
+    return None
+
+
+def describe_gateway_lifecycle_match(text: str, *, source: str = "the command") -> Optional[str]:
+    """Name the pass that refused *text*: branch, offending line and token (or None if none fires).
+
+    Same pass order as ``contains_gateway_lifecycle_command`` plus the label-independent
+    ``launchctl submit``/``bootstrap`` and interpreter-image kill branches, so a refusal can tell
+    the model what tripped the guard instead of one generic sentence it has to guess around
+    (#113944 follow-up).
+    """
+    if not text:
+        return None
+    from tools.shell_heredoc import strip_inert_heredoc_bodies
+
+    normalized = _SHELL_LINE_CONTINUATION.sub(" ", strip_inert_heredoc_bodies(text, mask_code_consumers=False))
+    match = _GATEWAY_LIFECYCLE_PATTERN.search(normalized)
+    if match:
+        return _branch_match_description(match, text, normalized, source)
+    profile_match = _PROFILE_FLAG_LIFECYCLE_PATTERN.search(normalized)
+    if profile_match:
+        named = (profile_match.group(1) or profile_match.group(2) or "").strip().strip("\"'")
+        if named and _named_profile_is_current(named):
+            return (
+                f"{_line_suffix(text, normalized, profile_match.start())}in {source}: branch "
+                f"profile-flag (`hermes -p {named} gateway ...` names the running profile) matched "
+                f"`{_clip_match_span(profile_match.group(0))}`"
+            )
+    for segment in _iter_command_segments(normalized):
+        joined = " ".join(segment)
+        stripped = _ARGV_LIST_PUNCTUATION.sub(" ", joined)
+        for candidate in ((joined, stripped) if stripped != joined else (joined,)):
+            match = _GATEWAY_LIFECYCLE_PATTERN.search(candidate)
+            if match:
+                return _branch_match_description(match, text, normalized, source, needle=candidate)
+    verb = _LAUNCHCTL_LIFECYCLE_VERBS_RE.search(normalized)
+    label = _HERMES_GATEWAY_LABEL_RE.search(normalized)
+    if verb and label:
+        return (
+            f"{_line_suffix(text, normalized, verb.start())}in {source}: branch B split-label "
+            f"launchctl (`{_clip_match_span(verb.group(0))}` with label `{label.group(0)}` in another segment)"
+        )
+    killed = _host_interpreter_kill_segment(normalized)
+    if killed is not None:
+        joined, index = killed
+        return (
+            f"{_line_suffix(text, normalized, index)}in {source}: branch E (process killer aimed at "
+            f"the host Python interpreter image) matched `{_clip_match_span(joined)}`"
+        )
+    for segment in _iter_command_segments(normalized):
+        index = _executed_command_index(segment)
+        if index is not None and _executable_name(segment[index]) == "launchctl":
+            arguments = segment[index + 1 :]
+            if arguments and arguments[0].lower() in {"submit", "bootstrap"}:
+                joined = " ".join(segment)
+                return (
+                    f"{_line_suffix(text, normalized, normalized.find(joined))}in {source}: branch "
+                    f"launchctl-{arguments[0].lower()} (registers a new job regardless of label) matched "
+                    f"`{_clip_match_span(joined)}`"
+                )
+    return None
+
+
 # Whole-walk work limits. The per-file cap and depth bound above limit one read, not the walk: a
 # command can reference arbitrarily many scripts, and the pure-Python shlex pass (quadratic on a
 # giant token) once held the GIL for minutes. These caps bound one whole walk and are charged
@@ -503,11 +623,13 @@ _MAX_LIFECYCLE_SCAN_REMOTE_READS = 64
 class _LifecycleScanBudget:
     """Shared work budget for one complete referenced-script walk. ``refusal`` records why the walk
     failed closed for a reason other than a lifecycle command (budget, size, device, live SQLite,
-    cloud placeholder) so the caller can tell the model the real reason (#113944)."""
+    cloud placeholder) so the caller can tell the model the real reason (#113944). ``match`` records
+    the branch, line and token that produced a lifecycle verdict (#113944 follow-up)."""
 
     __slots__ = (
         "bytes_remaining",
         "lines_remaining",
+        "match",
         "paths_remaining",
         "refusal",
         "remote_reads_remaining",
@@ -521,6 +643,7 @@ class _LifecycleScanBudget:
         self.paths_remaining = _MAX_LIFECYCLE_SCAN_PATHS
         self.remote_reads_remaining = _MAX_LIFECYCLE_SCAN_REMOTE_READS
         self.refusal: Optional[str] = None
+        self.match: Optional[str] = None
         self.scanned_bodies: set[str] = set()
 
     def charge_text(self, text: str, *, written_body: bool = False) -> bool:
@@ -1432,7 +1555,7 @@ def _contains_unsafe_gateway_action(
     command: str, *, cwd: Optional[str], depth: int, visited: set[Path], budget: _LifecycleScanBudget,
     read_remote_script: Optional[_ReadRemoteScriptFn] = None, executed: bool = True,
     written: Optional[dict[Path, list[str]]] = None, charge: bool = True,
-    gateway_pid: Optional[int] = None,
+    gateway_pid: Optional[int] = None, source: str = "the command",
 ) -> bool:
     """``executed=False`` means *command* is the content of a file that is only MENTIONED in inert
     (masked) text: it is still scanned for a literal lifecycle command, but "could not scan" (budget,
@@ -1448,17 +1571,25 @@ def _contains_unsafe_gateway_action(
     # Before the PID check: a kill payload it rescans (`sh -c 'bash P'`) resolves P to its written body.
     written = _collect_heredoc_written_scripts(command, cwd, written)
 
-    def recurse(text: str, cwd: Optional[str], executed: bool, charge: bool = True) -> bool:
+    def recurse(
+        text: str, cwd: Optional[str], executed: bool, charge: bool = True, source: Optional[str] = None,
+    ) -> bool:
         return _contains_unsafe_gateway_action(
             text, cwd=cwd, depth=depth + 1, visited=visited, budget=budget,
             read_remote_script=read_remote_script, executed=executed, written=written,
-            charge=charge, gateway_pid=gateway_pid,
+            charge=charge, gateway_pid=gateway_pid, source=source or "a nested payload",
         )
 
     if _direct_lifecycle_scan(command) or (
         executed and gateway_pid is not None
         and _targets_gateway_pid(command, gateway_pid, depth=depth, rescan=lambda text: recurse(text, cwd, True))
     ):
+        # Record WHAT matched once, closest to the site that refused: the branch + token/line the
+        # caller puts in its refusal text (#113944 follow-up).
+        budget.match = describe_gateway_lifecycle_match(command, source=source) or (
+            f"in {source}: a kill naming the gateway's own pid {gateway_pid}"
+            if gateway_pid is not None else f"in {source}: a gateway lifecycle command"
+        )
         return True
     if depth >= _MAX_REFERENCED_SCRIPT_DEPTH:
         return executed
@@ -1475,7 +1606,7 @@ def _contains_unsafe_gateway_action(
     walk_command = strip_inert_heredoc_bodies(command)
 
     for payload in _iter_shell_command_payloads(walk_command):
-        if recurse(payload, cwd, executed):
+        if recurse(payload, cwd, executed, source=f"the `sh -c` payload of {source}"):
             return True
 
     # Paths named only inside a masked body are still READ: an interpreter body that hands
@@ -1483,7 +1614,14 @@ def _contains_unsafe_gateway_action(
     # oversized/binary, budget) stay restricted to the executed view — a mere data mention must not
     # trip them. Executed candidates come first so a mention never starves a real script's budget.
     for script_path, candidate_executed in _walk_candidates(command, walk_command, cwd, executed):
-        if _scan_written_bodies(written.pop(_resolve_lenient(script_path), []), recurse, cwd, candidate_executed):
+        if _scan_written_bodies(
+            written.pop(_resolve_lenient(script_path), []),
+            lambda text, cwd, executed, charge=True: recurse(
+                text, cwd, executed, charge=charge,
+                source=f"the heredoc body written to `{script_path}`",
+            ),
+            cwd, candidate_executed,
+        ):
             return True
         # Do not touch a FileProvider path even to discover whether the file is hydrated.
         if _on_cloud_path(script_path):
@@ -1530,20 +1668,25 @@ def _contains_unsafe_gateway_action(
         if not script_text:
             continue
         # Relative references inside a script resolve against that script's directory, not the cwd.
-        if recurse(script_text, _resolve_script_directory(str(resolved)) or cwd, candidate_executed):
+        if recurse(
+            script_text, _resolve_script_directory(str(resolved)) or cwd, candidate_executed,
+            source=f"referenced script `{script_path}`",
+        ):
             return True
     return False
 
 
-def scan_gateway_lifecycle(
+def scan_gateway_lifecycle_with_detail(
     command: str, *, cwd: Optional[str] = None,
     read_remote_script: Optional[_ReadRemoteScriptFn] = None,
-    gateway_pid: Optional[int] = None,
-) -> tuple[bool, Optional[str]]:
-    """``(unsafe, refusal)``: *refusal* names a non-lifecycle reason the walk failed closed (budget,
-    size, device, live SQLite, cloud) so callers can tell the model; ``None`` when the verdict is a
-    real lifecycle command or the command is allowed. *gateway_pid* additionally refuses executed
-    literal-PID kills of that process; pass it only when the command runs in this PID namespace.
+    gateway_pid: Optional[int] = None, source: str = "the command",
+) -> tuple[bool, Optional[str], Optional[str]]:
+    """``(unsafe, refusal, match)``: *refusal* names a non-lifecycle reason the walk failed closed
+    (budget, size, device, live SQLite, cloud) so callers can tell the model; *match* names the
+    branch, offending line and token that made the verdict a real lifecycle command (#113944
+    follow-up). Both are ``None`` when the command is allowed. *gateway_pid* additionally refuses
+    executed literal-PID kills of that process; pass it only when the command runs in this PID
+    namespace.
 
     Total by construction: never raises. Direct scans are pure string ops; the referenced-script
     walk (filesystem, remote backends, shlex on decoded bytes) is best-effort defense-in-depth — an
@@ -1558,9 +1701,10 @@ def scan_gateway_lifecycle(
     try:
         unsafe = _contains_unsafe_gateway_action(
             command, cwd=cwd, depth=0, visited=set(), budget=budget,
-            read_remote_script=read_remote_script, gateway_pid=gateway_pid,
+            read_remote_script=read_remote_script, gateway_pid=gateway_pid, source=source,
         )
-        return unsafe, budget.refusal if unsafe else None
+        return unsafe, (budget.refusal if unsafe else None), (budget.match if unsafe else None)
+    # health: allow BLE001 -- total-by-contract guard boundary (#76762); logs with exc_info below.
     except Exception:
         logger.warning(
             "lifecycle guard referenced-script walk failed; "
@@ -1568,13 +1712,26 @@ def scan_gateway_lifecycle(
             exc_info=True,
         )
         try:
-            return _direct_lifecycle_scan(command) or (
+            unsafe = _direct_lifecycle_scan(command) or (
                 gateway_pid is not None and _targets_gateway_pid(command, gateway_pid)
-            ), None
-        except Exception:
+            )
+            return unsafe, None, (describe_gateway_lifecycle_match(command, source=source) if unsafe else None)
+        except Exception:  # health: allow BLE001 -- same total-by-contract fallback; last-resort scan
             # If even the data-argument masker fails, fall to raw regex + submit scan: stay total.
             return (contains_gateway_lifecycle_command(command)
-                    or contains_launchctl_submit_command(command)), None
+                    or contains_launchctl_submit_command(command)), None, None
+
+
+def scan_gateway_lifecycle(
+    command: str, *, cwd: Optional[str] = None,
+    read_remote_script: Optional[_ReadRemoteScriptFn] = None,
+    gateway_pid: Optional[int] = None, source: str = "the command",
+) -> tuple[bool, Optional[str]]:
+    """``(unsafe, refusal)`` — see ``scan_gateway_lifecycle_with_detail``."""
+    unsafe, refusal, _ = scan_gateway_lifecycle_with_detail(
+        command, cwd=cwd, read_remote_script=read_remote_script, gateway_pid=gateway_pid, source=source,
+    )
+    return unsafe, refusal
 
 
 def contains_gateway_lifecycle_command_or_referenced_script(
@@ -1594,6 +1751,7 @@ def check_gateway_lifecycle(prompt: Optional[str], script: Optional[str] = None)
     combined = prompt or ""
     python_script = False
     refusal: Optional[str] = None
+    detail: Optional[str] = None
     if script:
         resolved_script = _resolve_script_path(script)
         # Attribute the refusal correctly: not a lifecycle command, but a cloud path never opened.
@@ -1631,9 +1789,10 @@ def check_gateway_lifecycle(prompt: Optional[str], script: Optional[str] = None)
             refusal = budget.refusal
         else:
             unsafe = _lifecycle_command_scan_with_data_exemption(combined)
+            detail = describe_gateway_lifecycle_match(combined, source="the cron job") if unsafe else None
     else:
-        unsafe, refusal = scan_gateway_lifecycle(
-            combined, cwd=_resolve_script_directory(script) if script else None
+        unsafe, refusal, detail = scan_gateway_lifecycle_with_detail(
+            combined, cwd=_resolve_script_directory(script) if script else None, source="the cron job",
         )
     if unsafe and refusal:
         raise GatewayLifecycleBlocked(
@@ -1642,10 +1801,11 @@ def check_gateway_lifecycle(prompt: Optional[str], script: Optional[str] = None)
             "the job executes must be scannable (a regular text file under 1 MiB) before it can run."
         )
     if unsafe:
+        trigger = f" Matched {detail}." if detail else ""
         raise GatewayLifecycleBlocked(
             "Blocked: cron job contains a gateway lifecycle command or persistent "
             "launchctl submit operation. This is blocked to prevent agent-driven "
             "SIGTERM-respawn loops under launchd/systemd supervision "
             "(#30719). Run `hermes gateway restart` from a shell outside "
-            "the running gateway instead."
+            f"the running gateway instead.{trigger}"
         )

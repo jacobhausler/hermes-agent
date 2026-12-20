@@ -576,6 +576,54 @@ class TestTerminalToolGatewayLifecycleGuard:
         assert result["exit_code"] == 1
         assert "referenced script" in result["error"]
 
+    @pytest.mark.parametrize("cmd, branch", [
+        ("hermes gateway restart", "branch A"),
+        ("launchctl kickstart gui/501/ai.hermes.gateway", "branch B"),
+        ("systemctl --user restart hermes-gateway", "branch C"),
+        ("pkill -f hermes.*gateway", "branch D"),
+    ])
+    def test_refusal_names_the_matched_branch_and_token(self, monkeypatch, cmd, branch):
+        """The refusal names WHICH pass matched and the offending token, so the model stops
+        rewording the same command in a loop guessing which token tripped the guard."""
+        import tools.terminal_tool as tt
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
+
+        result = json.loads(tt.terminal_tool(command=cmd))
+
+        assert result["exit_code"] == 1
+        assert branch in result["error"]
+        assert f"`{cmd}`" in result["error"]
+
+    def test_refusal_names_the_line_of_a_multiline_command(self, monkeypatch):
+        import tools.terminal_tool as tt
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
+
+        result = json.loads(tt.terminal_tool(command="echo one\nhermes gateway stop\n"))
+
+        assert "line 2, in the command: branch A" in result["error"]
+
+    def test_refusal_names_the_referenced_script_and_line(self, monkeypatch, tmp_path):
+        import tools.terminal_tool as tt
+
+        script = tmp_path / "ops.sh"
+        script.write_text("#!/usr/bin/env bash\nsleep 5\nhermes gateway restart\n", encoding="utf-8")
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
+
+        result = json.loads(tt.terminal_tool(command=f"/bin/bash {script}"))
+
+        assert result["exit_code"] == 1
+        assert f"line 3, in referenced script `{script}`: branch A" in result["error"]
+        assert "`hermes gateway restart`" in result["error"]
+
+    def test_interpreter_kill_refusal_names_branch_e_and_the_token(self, monkeypatch):
+        import tools.terminal_tool as tt
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
+
+        result = json.loads(tt.terminal_tool(command="pkill -9 python3"))
+
+        assert result["exit_code"] == 1
+        assert "branch E" in result["error"]
+        assert "`pkill -9 python3`" in result["error"]
 
     def test_oversized_root_skips_launchctl_prescan_and_fails_closed(
         self, monkeypatch
