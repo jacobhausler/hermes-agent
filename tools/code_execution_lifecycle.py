@@ -50,7 +50,6 @@ _SINK_ATTRS = frozenset({
 })
 _SINK_ATTR_PREFIXES = ("_", "exec", "spawn", "posix_spawn", "popen", "kill", "fork", "startfile")
 
-_MAX_MATCH_CHARS = 120
 
 
 # Only straight-line top-level code qualifies: every statement runs, in order, in module scope, so
@@ -135,15 +134,15 @@ def lifecycle_guard_rejection(code: str) -> Optional[str]:
         HOST_INTERPRETER_KILL_REJECTION,
         contains_gateway_lifecycle_command,
         contains_host_interpreter_kill,
-        first_gateway_lifecycle_match,
+        describe_gateway_lifecycle_match,
     )
 
     if not contains_gateway_lifecycle_command(code) or _is_inert_python(code):
         return None
     if contains_host_interpreter_kill(code):
         return HOST_INTERPRETER_KILL_REJECTION
-    matched = first_gateway_lifecycle_match(code)
-    trigger = f" Matched `{matched[:_MAX_MATCH_CHARS]}` in the script." if matched else ""
+    detail = describe_gateway_lifecycle_match(code, source="the script")
+    trigger = f" Matched {detail}." if detail else ""
     return (
         "Blocked: cannot restart or stop the gateway from inside the "
         "gateway process. The gateway would kill this script before "

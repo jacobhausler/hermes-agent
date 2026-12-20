@@ -593,8 +593,9 @@ def gateway_lifecycle_block(
         HOST_INTERPRETER_KILL_REJECTION,
         contains_host_interpreter_kill,
         contains_launchctl_submit_command,
+        describe_gateway_lifecycle_match,
         lifecycle_scan_root_within_budget,
-        scan_gateway_lifecycle,
+        scan_gateway_lifecycle_with_detail,
     )
     # Keep the specific launchctl diagnostic when this optional pre-scan fits the
     # budget. The full fail-closed guard below still runs when it does not, so
@@ -617,7 +618,7 @@ def gateway_lifecycle_block(
         mounted_host=getattr(env, "host_cwd", None),
         env=env,
     )
-    unsafe, refusal = scan_gateway_lifecycle(
+    unsafe, refusal, match = scan_gateway_lifecycle_with_detail(
         command,
         cwd=guard_cwd,
         # Local backend only: the command shares this process's PID namespace, and the probe above
@@ -637,16 +638,22 @@ def gateway_lifecycle_block(
             "error",
         )
     if unsafe:
+        # Name what tripped the guard — branch, offending line and token — so the model stops
+        # re-wording the same command in a loop guessing which token matched (#113944 follow-up).
+        trigger = f" Matched {match}." if match else ""
         # Name the ownership-scoped route for image-name kills: the intent is almost always "stop
         # MY background job", and re-rolling the same over-broad spelling is what takes the gateway down.
         if lifecycle_scan_root_within_budget(command) and contains_host_interpreter_kill(command):
-            return _blocked_json(HOST_INTERPRETER_KILL_REJECTION, "error")
+            detail = describe_gateway_lifecycle_match(command)
+            return _blocked_json(
+                HOST_INTERPRETER_KILL_REJECTION + (f" Matched {detail}." if detail else ""), "error",
+            )
         return _blocked_json(
             "Blocked: command or referenced script cannot restart, stop, or "
             "uninstall the gateway from inside the gateway process. The gateway would "
             "kill this command before it could complete (SIGTERM propagates "
             "to child processes). Run `hermes gateway restart` from a "
-            "separate shell outside the running gateway.",
+            f"separate shell outside the running gateway.{trigger}",
             "error",
         )
     return None
