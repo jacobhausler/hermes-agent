@@ -366,6 +366,8 @@ The script timeout defaults to 3600 seconds (1 hour). `_get_script_timeout()` re
 
 This timeout bounds the **pre-run script only**, not the agent. Skill-based / LLM-driven jobs run on a separate *inactivity*-based budget (`HERMES_CRON_TIMEOUT`, default 600s of idle time, `0` = unlimited) — they can run for hours as long as they keep calling tools or streaming tokens, and are only killed after the configured idle period with no activity. On platforms where Python's monotonic clock excludes suspend (macOS and Linux), time the host spends asleep does not count toward that idle period; Windows behavior is unchanged. Scripts are dispatched to a persistent thread pool (not held under the tick lock), so a long-running script does not block other due jobs from firing.
 
+A `script` entry must resolve inside `$HERMES_HOME/scripts/`. A single-source estate keeps the canonical tool elsewhere and links it into `scripts/`: `cron.script_symlink_allowlist` in `config.yaml` lists the curated target directories such a symlink may resolve into (`~` expanded, each entry a directory; empty or absent keeps the strict containment rule). The named entry itself must still live in `scripts/` — an absolute path or traversal into an allowlisted directory is refused, and the same rule is enforced at job creation (`_validate_cron_script_path`) and run time (`_resolve_script_path`).
+
 On timeout or ownership cancellation, `cron.scheduler_script` uses the shared
 `agent.deadline.kill_process_tree` hard-kill path. On POSIX it briefly stops and
 rescans the live tree before signalling descendants and their parent, including

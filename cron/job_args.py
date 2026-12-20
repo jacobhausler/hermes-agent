@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Union
 
 from cron.jobs import effective_job_state
+from cron.script_symlink_allowlist import configured_roots, is_allowlisted_target
 
 import hermes_time
 
@@ -432,7 +433,10 @@ def _validate_cron_script_path(script: Optional[str]) -> Optional[str]:
     scripts_dir.mkdir(parents=True, exist_ok=True)
     resolved_script = scripts_dir / raw
     if validate_within_dir(resolved_script, scripts_dir):
-        return f"Script path escapes the scripts directory via traversal: {raw!r}"
+        # A symlink entry whose target directory is curated by cron.script_symlink_allowlist is
+        # the estate single-source case (est-orcj9.283); anything else leaving scripts/ is refused.
+        if not is_allowlisted_target(resolved_script, scripts_dir, configured_roots()):
+            return f"Script path escapes the scripts directory via traversal: {raw!r}"
     if not resolved_script.is_file():
         return (
             f"Script file not found: {resolved_script}. "

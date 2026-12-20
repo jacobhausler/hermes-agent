@@ -610,6 +610,161 @@ class TestScriptPathContainment:
         assert "blocked" in output.lower() or "outside" in output.lower()
 
 
+class TestScriptSymlinkAllowlist:
+    """est-orcj9.283: a symlink entry in scripts/ pointing into a curated single-source tree is
+    accepted when that target directory is listed in cron.script_symlink_allowlist. Everything
+    else stays blocked: the default is unchanged, the entry itself must still live in scripts/,
+    and an absolute path into an allowlisted tree is refused."""
+
+    @staticmethod
+    def _curated_script(tmp_path, name="canonical.py"):
+        canonical = tmp_path / "haus-docs" / "tools" / name
+        canonical.parent.mkdir(parents=True, exist_ok=True)
+        canonical.write_text('print("canonical ok")\n')
+        return canonical
+
+    @pytest.mark.platforms("posix")
+    def test_allowlisted_symlink_target_runs(self, cron_env, tmp_path, monkeypatch):
+        from cron import scheduler_script
+        from cron.scheduler_script import _run_job_script
+
+        canonical = self._curated_script(tmp_path)
+        (cron_env / "scripts" / "alert.py").symlink_to(canonical)
+        monkeypatch.setattr(scheduler_script, "configured_roots",
+                            lambda: [canonical.parent.resolve()])
+
+        success, output = _run_job_script("alert.py")
+        assert success is True, output
+        assert output == "canonical ok"
+
+    @pytest.mark.platforms("posix")
+    def test_symlink_outside_allowlist_still_blocked(self, cron_env, tmp_path, monkeypatch):
+        from cron import scheduler_script
+        from cron.scheduler_script import _run_job_script
+
+        canonical = self._curated_script(tmp_path)
+        outside = tmp_path / "elsewhere" / "evil.py"
+        outside.parent.mkdir()
+        outside.write_text('print("escaped")\n')
+        (cron_env / "scripts" / "sneaky.py").symlink_to(outside)
+        monkeypatch.setattr(scheduler_script, "configured_roots",
+                            lambda: [canonical.parent.resolve()])
+
+        success, output = _run_job_script("sneaky.py")
+        assert success is False
+        assert "outside the scripts directory" in output
+        assert "cron.script_symlink_allowlist" in output
+
+    @pytest.mark.platforms("posix")
+    def test_symlinked_directory_under_scripts_not_allowlisted(self, cron_env, tmp_path, monkeypatch):
+        """Only the final component may be a symlink: a symlinked DIR under scripts/ escapes."""
+        from cron import scheduler_script
+        from cron.scheduler_script import _run_job_script
+
+        curated = tmp_path / "tools" / "monitors"
+        curated.mkdir(parents=True)
+        (curated / "check.py").write_text('print("should not run")\n')
+        (cron_env / "scripts" / "monitors").symlink_to(curated, target_is_directory=True)
+        monkeypatch.setattr(scheduler_script, "configured_roots",
+                            lambda: [curated.parent.resolve()])
+
+        success, output = _run_job_script("monitors/check.py")
+        assert success is False
+        assert "outside the scripts directory" in output
+
+    @pytest.mark.platforms("posix")
+    def test_sibling_prefix_directory_not_allowlisted(self, cron_env, tmp_path, monkeypatch):
+        from cron import scheduler_script
+        from cron.scheduler_script import _run_job_script
+
+        root = tmp_path / "tools"
+        root.mkdir()
+        evil = tmp_path / "tools-evil" / "evil.py"
+        evil.parent.mkdir()
+        evil.write_text('print("escaped")\n')
+        (cron_env / "scripts" / "sneaky.py").symlink_to(evil)
+        monkeypatch.setattr(scheduler_script, "configured_roots", lambda: [root.resolve()])
+
+        success, output = _run_job_script("sneaky.py")
+        assert success is False
+        assert "outside the scripts directory" in output
+
+    def test_absolute_path_into_allowlisted_tree_blocked(self, cron_env, tmp_path, monkeypatch):
+        from cron import scheduler_script
+        from cron.scheduler_script import _run_job_script
+
+        canonical = self._curated_script(tmp_path)
+        monkeypatch.setattr(scheduler_script, "configured_roots",
+                            lambda: [canonical.parent.resolve()])
+
+        success, output = _run_job_script(str(canonical))
+        assert success is False
+        assert "outside the scripts directory" in output
+
+    @pytest.mark.platforms("posix")
+    def test_creation_accepts_allowlisted_symlink(self, cron_env, tmp_path, monkeypatch):
+        from cron import job_args
+        from cron.job_args import _validate_cron_script_path
+
+        canonical = self._curated_script(tmp_path)
+        (cron_env / "scripts" / "alert.py").symlink_to(canonical)
+        monkeypatch.setattr(job_args, "configured_roots",
+                            lambda: [canonical.parent.resolve()])
+
+        assert _validate_cron_script_path("alert.py") is None
+
+    @pytest.mark.platforms("posix")
+    def test_creation_rejects_symlink_outside_allowlist(self, cron_env, tmp_path, monkeypatch):
+        from cron import job_args
+        from cron.job_args import _validate_cron_script_path
+
+        canonical = self._curated_script(tmp_path)
+        outside = tmp_path / "elsewhere" / "evil.py"
+        outside.parent.mkdir()
+        outside.write_text('print("escaped")\n')
+        (cron_env / "scripts" / "sneaky.py").symlink_to(outside)
+        monkeypatch.setattr(job_args, "configured_roots",
+                            lambda: [canonical.parent.resolve()])
+
+        error = _validate_cron_script_path("sneaky.py")
+        assert error is not None
+        assert "escapes the scripts directory" in error
+
+    def test_creation_rejects_absolute_allowlisted_path(self, cron_env, tmp_path, monkeypatch):
+        from cron import job_args
+        from cron.job_args import _validate_cron_script_path
+
+        canonical = self._curated_script(tmp_path)
+        monkeypatch.setattr(job_args, "configured_roots",
+                            lambda: [canonical.parent.resolve()])
+
+        error = _validate_cron_script_path(str(canonical))
+        assert error is not None
+        assert "must be relative" in error
+
+    def test_configured_roots_parses_config_list(self, tmp_path):
+        from cron.script_symlink_allowlist import configured_roots
+
+        listed = tmp_path / "haus-docs"
+        listed.mkdir()
+        roots = configured_roots(
+            {"script_symlink_allowlist": [str(listed), "relative/ignored", 7, ""]})
+        assert roots == [listed.resolve()]
+        assert configured_roots({"script_symlink_allowlist": str(listed)}) == [listed.resolve()]
+        assert configured_roots({"script_symlink_allowlist": []}) == []
+        assert configured_roots({}) == []
+
+    def test_config_yaml_allowlist_is_read(self, cron_env, tmp_path):
+        from cron.script_symlink_allowlist import configured_roots
+
+        listed = tmp_path / "haus-docs"
+        listed.mkdir()
+        (cron_env / "config.yaml").write_text(
+            f"cron:\n  script_symlink_allowlist:\n    - {listed}\n", encoding="utf-8")
+
+        assert configured_roots() == [listed.resolve()]
+
+
 class TestCronjobToolScriptValidation:
     """Test API-boundary validation of cron script paths in cronjob_tools."""
 
