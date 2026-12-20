@@ -1551,6 +1551,10 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
     # A lost automation turn has nobody to resolve it: it settles interrupted before any FIFO runs.
     from gateway.session_unattended_unknown import settle_recovered_unattended
     await asyncio.to_thread(settle_recovered_unattended, persistence, epoch)
+    # A pending row on a session its lane route has moved past can never be admitted: settle it
+    # interrupted (the /discard outcome) before any FIFO runs, so no drain retries it forever.
+    from gateway.session_superseded import settle_superseded_admissions
+    await asyncio.to_thread(settle_superseded_admissions, persistence, runner.session_store, epoch)
     await asyncio.to_thread(backfill_legacy_session_owners, persistence)
     await asyncio.to_thread(backfill_compression_created_sources, persistence)
     from gateway.session_local_recovery import release_handed_off_receipts
