@@ -747,11 +747,14 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
     from hermes_constants import get_hermes_home
     from hermes_cli.profiles import get_profile_dir
     from tools.bot_live_delivery import (
-        deliver_to_live_owner, find_canonical_live_owner, read_delivery_result,
+        PreDialError, deliver_to_live_owner, find_canonical_live_owner, read_delivery_result,
     )
 
     job_id = job.get("id", "?")
     profile_label = profile or "(own)"
+    target = f"bot-chat:{profile_label}"
+    key = None
+    home = None
     message = bot_chat_message(job, content)
     try:
         source_home = get_hermes_home().resolve()
@@ -772,7 +775,6 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
         ).encode("utf-8")).hexdigest()
         # Read BEFORE discovery: the previous owner may have exited after accepting.
         receipt = read_delivery_result(home, key)
-        target = f"bot-chat:{profile_label}"
         if receipt is None and suppress_notification:
             # Suppression is a durable disposition, not a send: the failure notice is booked
             # against the job and never handed to the owner (the target profile hides
@@ -792,8 +794,21 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
             if owner is None:
                 return f"bot-chat delivery to profile '{profile_label}' unverified: no canonical Bot Chat"
             # A failure notice rides as ``diagnostic`` so the target's reply stays muted.
-            receipt = deliver_to_live_owner(home, owner, message, delivery_id=key,
-                **({"notification_category": "diagnostic"} if for_failure else {}))
+            try:
+                receipt = deliver_to_live_owner(home, owner, message, delivery_id=key,
+                    **({"notification_category": "diagnostic"} if for_failure else {}))
+            except PreDialError as exc:
+                # The door died before its RPC reached the socket: nothing was admitted, so this is
+                # a definite no-send. Park it on the durable defer lane (retried by a later tick)
+                # with a named reason instead of a dead-end ``unverified:`` with an empty detail.
+                from cron.bot_chat_legacy import defer
+                detail = f"{type(exc).__name__}: {exc or 'no details'}"
+                defer(key, job, content, home, for_failure=for_failure,
+                      reason=f"pre_dial_failure: {detail}")
+                job.setdefault("_bot_chat_delivery_receipts", {})[target] = {
+                    "status": "queued", "delivery_id": key}
+                return (f"{target} queued (receipt {key}): pre-dial failure ({detail}); "
+                        "admitted once it is")
         if (receipt["message"] != message
                 or receipt.get("notification_category", "result") != ("diagnostic" if for_failure else "result")):
             raise ValueError("delivery id already belongs to a different payload")
@@ -808,10 +823,31 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                   else receipt.get("error") or receipt.get("reason") or "not completed")
         return f"{target} {status} (receipt {key}): {detail}"
     except Exception as exc:
+        detail = f"{type(exc).__name__}: {exc or 'no details'}"
+        # A timeout or disconnect after the RPC went out is ambiguous, not a non-delivery: the
+        # authority may have admitted the id (e.g. admission queued behind a restarted owner's
+        # first turn, then the reply missed the 30s budget). Re-read the durable receipt before
+        # calling the hand-off unverified, so an admitted wake reports its real receipt status.
+        if key and home:
+            try:
+                admitted = read_delivery_result(home, key)
+            except Exception:
+                admitted = None
+            if (admitted and admitted.get("message") == message
+                    and admitted.get("notification_category", "result")
+                    == ("diagnostic" if for_failure else "result")):
+                status = admitted.get("status")
+                job.setdefault("_bot_chat_delivery_receipts", {})[target] = {
+                    "status": status, "delivery_id": key}
+                if status == "settled":
+                    return None
+                if status in ("queued", "claimed"):
+                    return f"{target} {status} (receipt {key}): completion unverified; do not resend"
+                reason = admitted.get("error") or admitted.get("reason") or "not completed"
+                return f"{target} {status} (receipt {key}): {reason}"
         # The class name rides even when the exception has no message: a bare
         # ``unverified: `` after the colon left the job record with nothing to act on.
-        return (f"bot-chat delivery to profile '{profile_label}' unverified: "
-                f"{type(exc).__name__}: {exc or 'no details'}")
+        return (f"bot-chat delivery to profile '{profile_label}' unverified: {detail}")
 
 
 def _normalize_deliver_value(deliver) -> str:
