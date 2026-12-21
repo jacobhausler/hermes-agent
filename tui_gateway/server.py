@@ -47,6 +47,7 @@ from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 from tui_gateway import git_probe, stream_segments
 from tui_gateway.checkpoints import (_load_checkpoints_enabled, _resolve_checkpoint_hash,
                                      resolve_checkpoints_enabled as _resolve_checkpoints_enabled)
+from tui_gateway import _rpc_pool
 from tui_gateway._env import env_float, env_int
 from tui_gateway.turn_marker import clear_turn_marker, marker_writer_state, read_turn_marker, record_turn_start
 from tui_gateway.contracts import registry as _contracts
@@ -205,8 +206,9 @@ _LONG_HANDLERS = frozenset({
 })
 
 _rpc_pool_workers = max(2, env_int("HERMES_TUI_RPC_POOL_WORKERS", 8))
-_pool = concurrent.futures.ThreadPoolExecutor(max_workers=_rpc_pool_workers, thread_name_prefix="tui-rpc")
-atexit.register(lambda: _pool.shutdown(wait=False, cancel_futures=True))
+# One pool per process: a second execution of this module body reuses the live executor (and
+# reports itself once) instead of stranding another never-discarded tui-rpc_* worker set.
+_pool = _rpc_pool.get_pool(_rpc_pool_workers, caller=__name__)
 
 # Exact in-memory session record executing on the current turn thread — unlike a public session id,
 # this object identity cannot be supplied by RPC.
