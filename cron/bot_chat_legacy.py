@@ -21,16 +21,24 @@ logger = logging.getLogger(__name__)
 _warned: set[Path] = set()
 
 
-def defer(key: str, job: dict, content: str, home: Path, *, for_failure: bool) -> None:
-    """Park one never-admitted output under its delivery id; a later tick hands it to the owner."""
+def defer(key: str, job: dict, content: str, home: Path, *, for_failure: bool,
+          reason: str = "") -> None:
+    """Park one never-admitted output under its delivery id; a later tick hands it to the owner.
+
+    ``reason`` names why the attempt was not admitted (e.g. a pre-dial failure), so the parked
+    record itself is an explicit non-attempt receipt rather than an unexplained queued blob.
+    """
     import time
     root = get_hermes_home().resolve() / "cron" / "bot_chat_pending"
     make_user_dir(root, parents=True, exist_ok=True, mode=0o700)
     path = root / f"{key}.json"
     if not path.exists():  # an existing record (queued or already transferred) keeps its status
-        atomic_json_write(path, dict(
+        record = dict(
             id=key, status="queued", job={k: job[k] for k in ("id", "name") if k in job}, content=content,
-            home=str(home), for_failure=for_failure, sequence=time.time_ns()), fsync_dir=True, mode=0o600)
+            home=str(home), for_failure=for_failure, sequence=time.time_ns())
+        if reason:
+            record["reason"] = reason
+        atomic_json_write(path, record, fsync_dir=True, mode=0o600)
 
 
 def _queued(root: Path) -> list[tuple[Path, dict]]:
