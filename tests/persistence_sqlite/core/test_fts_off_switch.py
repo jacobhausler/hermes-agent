@@ -141,28 +141,39 @@ def test_reenabling_the_switch_rebuilds_from_canonical_messages(tmp_path):
         on.close()
 
 
-def test_off_switch_is_read_from_the_served_profiles_config(tmp_path):
-    """A routed profile with its own switch false stays off while the launch home keeps FTS on."""
+def test_open_handle_searches_by_like_after_another_open_drops_the_index(tmp_path):
+    """A gateway that opened the store before the switch keeps it open while a CLI open drops the index: its
+    appends still land and its searches answer from canonical rows, not empty."""
+    db_path = tmp_path / "seat_state.db"
+    held = StoreHolder(db_path=db_path)
+    try:
+        create_session(held, session_id="s1", source="cli")
+        append_message(held, "s1", role="user", content="needle before the drop")
+        _set_fts_enabled(False)
+        StoreHolder(db_path=db_path).close()
+        assert _fts_objects(db_path) == []
+        append_message(held, "s1", role="user", content="needle after the drop")
+        assert len(search_messages(held, "needle")) == 2
+    finally:
+        held.close()
+
+
+def test_each_store_follows_its_own_profiles_switch_whichever_home_is_active():
+    """One gateway holds every served profile's store and its housekeeping tick runs in the launch home: the config
+    beside each store decides, at open and on the deferred-rebuild retry."""
     root = get_hermes_home()
     alpha = root / "profiles" / "alpha"
     alpha.mkdir(parents=True)
     (root / "config.yaml").write_text("sessions:\n  fts_enabled: true\n", encoding="utf-8")
     (alpha / "config.yaml").write_text("sessions:\n  fts_enabled: false\n", encoding="utf-8")
-    token = set_hermes_home_override(str(alpha))
-    try:
-        off = StoreHolder(db_path=alpha / "state.db")
+    for active in (root, alpha):
+        token = set_hermes_home_override(str(active))
         try:
-            create_session(off, session_id="s1", source="cli")
-            append_message(off, "s1", role="user", content="profile off needle")
-            assert _fts_objects(alpha / "state.db") == []
-            assert len(search_messages(off, "needle")) == 1
+            with StoreHolder(db_path=alpha / "state.db") as off, StoreHolder(db_path=root / "state.db") as on:
+                assert off._fts_enabled is False
+                assert retry_deferred_fts_recovery(off) is False
+                assert _fts_objects(alpha / "state.db") == []
+                assert on._fts_enabled is True
+                assert "messages_fts" in _fts_objects(root / "state.db")
         finally:
-            off.close()
-    finally:
-        reset_hermes_home_override(token)
-
-    on = StoreHolder(db_path=root / "state.db")
-    try:
-        assert "messages_fts" in _fts_objects(root / "state.db")
-    finally:
-        on.close()
+            reset_hermes_home_override(token)
