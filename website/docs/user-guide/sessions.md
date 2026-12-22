@@ -1207,8 +1207,9 @@ sessions:
 - The next writer open (gateway, CLI, cron — any process that opens `state.db` for writing)
   drops both FTS tables, their source views and all six sync triggers. No trigger is left behind,
   so canonical message appends keep working, and no later open recreates the indexes while the
-  switch is `false`. A process that already has the store open keeps its current flags until it
-  reopens.
+  switch is `false`. A process that already has the store open answers its searches by `LIKE` from
+  then on. The switch is read from the `config.yaml` beside each `state.db`, so one gateway serving
+  several profiles keeps the index for the others.
 - Message search keeps working: `session_search` and `GET /api/sessions/search` (the desktop
   session-search box) fall back to a `LIKE` scan over canonical rows. On a large `state.db` that
   scan is far slower than the index (cold scans of a multi-GB store run into minutes).

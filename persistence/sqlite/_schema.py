@@ -649,12 +649,20 @@ def _defer_stale_fts_for_holders(holder: StoreHolder, cursor: sqlite3.Cursor, fo
     return True
 
 
+def _fts_switched_on(holder: StoreHolder) -> bool:
+    """``fts_index_enabled`` for the profile that owns this store, whichever home is active: one gateway holds every
+    served profile's store and its housekeeping retry runs in the launch home."""
+    from persistence.sqlite._backend import _home_bound
+    with _home_bound(Path(holder.db_path).parent):
+        return fts_index_enabled()
+
+
 def _recover_stale_fts(holder: StoreHolder, cursor: sqlite3.Cursor, *, legacy: bool, timeout_seconds=None) -> bool:
     """Atomically rebuild stale base/trigram indexes and resume syncing. *timeout_seconds*
     bounds the admission wait (None = full startup budget, ``0`` = non-blocking retry).
     Fails closed: holders or a lost admission race leave the breadcrumb set. The
     ``sessions.fts_enabled: false`` off-switch refuses every rebuild path."""
-    if not fts_index_enabled():
+    if not _fts_switched_on(holder):
         return False
     foreign_holders = holder._foreign_state_db_holders()
     if foreign_holders and _defer_stale_fts_for_holders(holder, cursor, foreign_holders):
@@ -681,7 +689,7 @@ def retry_deferred_fts_recovery(holder: StoreHolder) -> bool:
     and tried again later, no new thread — the caller is an existing periodic tick (gateway
     housekeeping). See #100108, #97940.
     """
-    if not holder._fts_stale or not fts_index_enabled():
+    if not holder._fts_stale or not _fts_switched_on(holder):
         # The off-switch detaches this holder deliberately; never rebuild behind it.
         return False
     if holder._quarantine_reason() is not None:
@@ -1445,7 +1453,7 @@ def _init_fts(holder: StoreHolder, cursor: sqlite3.Cursor) -> None:
     ``sessions.fts_enabled: false`` is the durable off-switch: drop the family instead of
     creating it and detach this holder (in-process only, no persistent stale breadcrumb) so
     search takes the LIKE path."""
-    if not fts_index_enabled():
+    if not _fts_switched_on(holder):
         _drop_fts_family_for_off_switch(holder, cursor)
         _mark_fts_detached(holder)
         return

@@ -735,7 +735,9 @@ def _search_messages_impl(
     else:
         try:
             matches = _fts_match_read(holder, "messages_fts", query, **route)
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc):  # another process's off-switch open dropped the index under this handle
+                return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields)
             return []  # FTS5 syntax error despite sanitization
         except sqlite3.DatabaseError as exc:
             # Corruption parent class: detach the derived indexes and answer from
