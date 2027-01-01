@@ -227,9 +227,13 @@ class MCPServerRunMixin:
                 from tools.mcp_oauth import _oauth_interactive_enabled
 
                 _oauth_interactive_enabled.set(False)
-            # Every revival is a re-attempt of a still-failed server (a discovery nudge included):
-            # count it now so the NEXT park waits longer; a proven session resets the streak.
-            self._parked_probe_failures += 1
+            # Only a self-probe that finds the server still down proves the outage persists and
+            # lengthens the backoff. A wake requested by a tool call (or a discovery nudge /
+            # manual refresh) says the server was asked to come back, not that it failed on its
+            # own schedule: counting it pushed the next unattended probe from 5 min to 1 h while
+            # job retries hammered a parked server during an outage that was already over.
+            if outcome == "self-probe":
+                self._parked_probe_failures += 1
             self._park_quiet = False
             logger.debug(
                 "MCP server '%s': attempting revival %s (%s); rebuilding transport.",
